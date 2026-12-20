@@ -28,9 +28,17 @@ init_db()
 
 st.set_page_config(
     page_title="Radar COT",
-    page_icon="§",
+    page_icon="logo.png",
     layout="wide",
     initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <link rel="apple-touch-icon" href="logo.png">
+    <link rel="icon" type="image/png" href="logo.png">
+    """,
+    unsafe_allow_html=True,
 )
 
 INK_AND_PAPER_CSS = """
@@ -604,6 +612,7 @@ has_local_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
 
 # -------------------- BARRA LATERAL --------------------
 with st.sidebar:
+    st.image(str(BASE_DIR / "logo.png"), width=160)
     st.markdown('<div class="sidebar-brand">Radar COT</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="sidebar-tagline">Edición crítica de literatura en Cirugía Ortopédica y Traumatología</div>',
