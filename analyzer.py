@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 from dotenv import load_dotenv
 from google import genai
-from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
 

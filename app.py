@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import time
@@ -11,6 +12,16 @@ import streamlit as st
 import yaml
 from dotenv import load_dotenv
 from streamlit_local_storage import LocalStorage
+
+import analyzer as _analyzer_mod
+import pubmed_client as _pubmed_client_mod
+
+if not hasattr(_analyzer_mod, "PREFERRED_FREE_TIER_MODELS") or not hasattr(
+    _analyzer_mod, "curate_top_articles"
+):
+    importlib.reload(_analyzer_mod)
+if not hasattr(_pubmed_client_mod, "build_balanced_pool"):
+    importlib.reload(_pubmed_client_mod)
 
 from analyzer import (
     PREFERRED_FREE_TIER_MODELS,
