@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -7,17 +8,15 @@ from typing import Any
 import streamlit as st
 import yaml
 from dotenv import load_dotenv
+from streamlit_local_storage import LocalStorage
 
 from analyzer import (
     analyze_article,
     create_preset,
     delete_preset,
     generate_outreach_draft,
-    get_favorite_articles,
-    get_favorites,
     get_presets,
     init_db,
-    toggle_favorite,
     update_preset,
 )
 from pubmed_client import PubMedClient
@@ -25,6 +24,9 @@ from pubmed_client import PubMedClient
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 init_db()
+
+LS_API_KEY = "cot_radar_api_key"
+LS_FAVORITES_KEY = "cot_radar_favorites"
 
 st.set_page_config(
     page_title="Radar COT",
@@ -382,8 +384,77 @@ def is_high_evidence(study_type: str) -> bool:
     )
 
 
-def get_effective_api_key(user_input_key: str) -> str | None:
-    cleaned = (user_input_key or "").strip()
+def _next_ls_key(prefix: str) -> str:
+    seq = st.session_state.get("ls_op_seq", 0) + 1
+    st.session_state["ls_op_seq"] = seq
+    return f"{prefix}_{seq}"
+
+
+def load_browser_favorites(local_storage: LocalStorage) -> list[dict[str, Any]]:
+    raw = local_storage.getItem(LS_FAVORITES_KEY)
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict) and item.get("pmid")]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [
+                    item for item in parsed if isinstance(item, dict) and item.get("pmid")
+                ]
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def build_favorite_record(
+    article: dict[str, Any], analysis: dict[str, Any]
+) -> dict[str, Any]:
+    pmid = str(article.get("pmid", ""))
+    return {
+        "pmid": pmid,
+        "titulo": article.get("titulo", ""),
+        "revista": article.get("revista", ""),
+        "fecha": article.get("fecha", ""),
+        "primer_autor": article.get("primer_autor", ""),
+        "doi": article.get("doi", ""),
+        "url": article.get("url") or f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+        "analysis": {
+            "titular_clinico": analysis.get("titular_clinico", ""),
+            "tipo_estudio": analysis.get("tipo_estudio", "Otro"),
+            "diseno_y_muestra": analysis.get(
+                "diseno_y_muestra", "No especificado en abstract"
+            ),
+            "resumen_detallado": analysis.get("resumen_detallado", ""),
+            "limitaciones_y_conclusion": analysis.get("limitaciones_y_conclusion", ""),
+            "resumen_corto": analysis.get("resumen_corto", ""),
+        },
+    }
+
+
+def toggle_browser_favorite(
+    local_storage: LocalStorage,
+    article: dict[str, Any],
+    analysis: dict[str, Any],
+) -> bool:
+    pmid = str(article.get("pmid", ""))
+    current = load_browser_favorites(local_storage)
+    exists = any(str(item.get("pmid")) == pmid for item in current)
+    if exists:
+        updated = [item for item in current if str(item.get("pmid")) != pmid]
+        saved = False
+    else:
+        updated = [build_favorite_record(article, analysis)] + current
+        saved = True
+    local_storage.setItem(
+        LS_FAVORITES_KEY,
+        json.dumps(updated, ensure_ascii=False),
+        key=_next_ls_key("ls_set_favs"),
+    )
+    return saved
+
+
+def get_effective_api_key(stored_browser_key: str) -> str | None:
+    cleaned = (stored_browser_key or "").strip()
     if cleaned:
         return cleaned
     env_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -457,6 +528,7 @@ def render_article_entry(
     api_key: str | None,
     key_prefix: str,
     favorite_pmids: set[str],
+    local_storage: LocalStorage,
 ) -> None:
     pmid = str(article["pmid"])
     is_fav = pmid in favorite_pmids
@@ -518,8 +590,11 @@ def render_article_entry(
             use_container_width=True,
             type="secondary",
         ):
-            toggle_favorite(pmid)
-            st.rerun()
+            added = toggle_browser_favorite(local_storage, article, analysis)
+            if added:
+                st.toast("Artículo guardado en tus favoritos del navegador.")
+            else:
+                st.toast("Artículo eliminado de favoritos.")
 
     # Desplegable discreto de borrador de divulgación (solo bajo demanda)
     with st.expander("Borrador de divulgación"):
@@ -593,7 +668,7 @@ def render_article_entry(
     st.markdown('<hr class="ink-divider">', unsafe_allow_html=True)
 
 
-# Estado de sesión
+# Estado de sesión y almacenamiento local del navegador
 if "search_executed" not in st.session_state:
     st.session_state["search_executed"] = False
 if "fetched_articles" not in st.session_state:
@@ -603,12 +678,18 @@ if "analyzed_map" not in st.session_state:
 if "last_search_meta" not in st.session_state:
     st.session_state["last_search_meta"] = ""
 
+localS = LocalStorage(key="cot_radar_local_storage")
+
+raw_browser_key = localS.getItem(LS_API_KEY)
+stored_browser_key = raw_browser_key.strip() if isinstance(raw_browser_key, str) else ""
+
 config = load_config()
 themes_list = list(config.get("themes", {}).keys())
 journals_list = list(config.get("journals", {}).keys())
 intervals_map: dict[str, int] = config.get("intervals_days", {"1 mes": 30})
 intervals_list = list(intervals_map.keys())
-has_local_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
+has_local_env_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
+has_any_api_key = bool(stored_browser_key or has_local_env_key)
 
 # -------------------- BARRA LATERAL --------------------
 with st.sidebar:
@@ -705,23 +786,62 @@ with st.sidebar:
 
     st.markdown('<hr class="sidebar-rule">', unsafe_allow_html=True)
 
-    with st.expander("Configuración de API", expanded=not has_local_key):
-        user_api_key = st.text_input(
-            "API Key de Gemini",
-            type="password",
-            placeholder="Pega tu clave de Google AI Studio...",
-            help="Obtén tu clave en https://aistudio.google.com/apikey",
-        )
-        if has_local_key:
-            st.caption("Clave local detectada (opcional sobreescribir).")
+    with st.expander("Configuración de API", expanded=not has_any_api_key):
+        if stored_browser_key:
+            st.caption("Clave guardada en este navegador.")
+        elif has_local_env_key:
+            st.caption("Clave local detectada en .env (opcional sobreescribir).")
         else:
-            st.caption("Introduce tu API Key para analizar artículos.")
+            st.caption("Introduce tu API Key de Gemini para analizar artículos.")
+
+        with st.form("api_key_form", clear_on_submit=True, border=False):
+            api_key_input = st.text_input(
+                "API Key de Gemini",
+                type="password",
+                placeholder="AIza...",
+                help="Obtén tu clave gratuita en https://aistudio.google.com/apikey",
+            )
+            save_key_submitted = st.form_submit_button(
+                "Guardar clave",
+                use_container_width=True,
+                type="secondary",
+            )
+
+        if save_key_submitted:
+            cleaned_key = api_key_input.strip()
+            if (cleaned_key.startswith("AIza") or cleaned_key.startswith("AQ.")) and len(
+                cleaned_key
+            ) >= 15:
+                localS.setItem(
+                    LS_API_KEY,
+                    cleaned_key,
+                    key=_next_ls_key("ls_set_api_key"),
+                )
+                stored_browser_key = cleaned_key
+                st.success("Clave guardada en este navegador.")
+            else:
+                st.warning(
+                    "Introduce una API Key válida de Google AI Studio (empieza por AIza...)."
+                )
+
+        if stored_browser_key:
+            if st.button(
+                "Borrar clave guardada",
+                key="delete_saved_api_key_btn",
+                use_container_width=True,
+                type="secondary",
+            ):
+                localS.eraseItem(LS_API_KEY, key=_next_ls_key("ls_del_api_key"))
+                localS.storedItems.pop(LS_API_KEY, None)
+                stored_browser_key = ""
+                st.caption("Clave eliminada de este navegador.")
+
         st.markdown(
             "<small><a href='https://aistudio.google.com/apikey' target='_blank' style='color:#8B2635;text-decoration:none;'>Google AI Studio ↗</a></small>",
             unsafe_allow_html=True,
         )
 
-effective_api_key = get_effective_api_key(user_api_key)
+effective_api_key = get_effective_api_key(stored_browser_key)
 
 # -------------------- CABECERA EDITORIAL --------------------
 st.markdown(
@@ -994,7 +1114,7 @@ with tab_radar:
         st.markdown('<hr class="ink-divider" style="margin:1.25rem 0 1.4rem 0;">', unsafe_allow_html=True)
         articles = st.session_state["fetched_articles"]
         analyzed_map: dict[str, dict[str, Any]] = st.session_state["analyzed_map"]
-        favorite_pmids = set(get_favorites())
+        favorite_pmids = {str(item["pmid"]) for item in load_browser_favorites(localS)}
 
         if st.session_state["last_search_meta"]:
             st.markdown(
@@ -1029,6 +1149,7 @@ with tab_radar:
                     api_key=effective_api_key,
                     key_prefix="radar",
                     favorite_pmids=favorite_pmids,
+                    local_storage=localS,
                 )
 
             if other_articles:
@@ -1086,11 +1207,11 @@ with tab_radar:
 
 # -------------------- PESTAÑA 2: MIS FAVORITOS --------------------
 with tab_favs:
-    fav_articles = get_favorite_articles()
+    fav_articles = load_browser_favorites(localS)
     if not fav_articles:
         st.markdown(
             '<div class="ink-prose" style="color:#52525B;padding-top:0.5rem;">'
-            "Todavía no hay artículos guardados. Pulsa <strong>☆ Guardar en favoritos</strong> en cualquier entrada para conservarla en tu archivo personal."
+            "Todavía no hay artículos guardados. Pulsa <strong>☆ Guardar en favoritos</strong> en cualquier entrada para conservarla en este navegador."
             "</div>",
             unsafe_allow_html=True,
         )
@@ -1107,4 +1228,5 @@ with tab_favs:
                 api_key=effective_api_key,
                 key_prefix="favs",
                 favorite_pmids=fav_pmids_set,
+                local_storage=localS,
             )
