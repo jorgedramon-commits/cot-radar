@@ -42,6 +42,42 @@ journals:
   "Journal of Bone Oncology": "J Bone Oncol"
   "Journal of Surgical Oncology": "J Surg Oncol"
 
+journal_priority:
+  # Nivel 1 = mayor prioridad en desempates dentro de un mismo rango de evidencia
+  "JBJS": 1
+  "J Bone Joint Surg Am": 1
+  "BJJ": 1
+  "Bone Joint J": 1
+  "AJSM": 1
+  "Am J Sports Med": 1
+  "CORR": 1
+  "Clin Orthop Relat Res": 1
+  "The Spine Journal": 1
+  "Spine J": 1
+  "JAAOS": 1
+  "J Am Acad Orthop Surg": 1
+  "Arthroscopy": 2
+  "JSES": 2
+  "J Shoulder Elbow Surg": 2
+  "Journal of Arthroplasty (JOA)": 2
+  "J Arthroplasty": 2
+  "JOT": 2
+  "J Orthop Trauma": 2
+  "EFORT Open Reviews": 2
+  "EFORT Open Rev": 2
+  "JPO (Pediatr Orthop)": 2
+  "J Pediatr Orthop": 2
+  "Journal of Surgical Oncology": 2
+  "J Surg Oncol": 2
+  "Journal of ISAKOS": 3
+  "J ISAKOS": 3
+  "RECOT": 3
+  "Rev Esp Cir Ortop Traumatol": 3
+  "JCO (Children's Orthop)": 3
+  "J Child Orthop": 3
+  "Journal of Bone Oncology": 3
+  "J Bone Oncol": 3
+
 themes:
   "Todas las temáticas": []
   "Hombro y Codo":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,9 +28,53 @@ MONTH_MAP = {
     "Dec": "12",
 }
 
+# Regex de clasificación de nivel de evidencia (insensibles a mayúsculas)
+_SR_MA_INCLUDE_RE = re.compile(
+    r"\b(?:meta-?analysis|meta-?an[aá]lisis|metaan[aá]lisis|systematic review|"
+    r"revisi[oó]n sistem[aá]tica|practice guideline|guideline|consensus)\b",
+    re.IGNORECASE,
+)
+_SR_MA_EXCLUDE_RE = re.compile(
+    r"\b(?:scoping review|narrative review|revisi[oó]n narrativa|mini-?review|"
+    r"literature review|current concepts review)\b",
+    re.IGNORECASE,
+)
+
+_RCT_EXCLUDE_RE = re.compile(
+    r"\b(?:non[- ]?randomi[sz]ed|quasi[- ]?randomi[sz]ed|pseudo[- ]?randomi[sz]ed|"
+    r"no aleatorizado)\b",
+    re.IGNORECASE,
+)
+_RCT_TITLE_RE = re.compile(
+    r"\b(?:randomi[sz]ed\b.{0,45}\b(?:controlled|clinical|trial|study)|"
+    r"ensayo\b.{0,30}\baleatorizado)\b",
+    re.IGNORECASE,
+)
+
+_CLINICAL_MID_RE = re.compile(
+    r"\b(?:prospective cohort|prospective study|multicenter|multicentre|"
+    r"registry|national database|propensity|comparative study|"
+    r"cohorte prospectiva|registro|multic[eé]ntrico)\b",
+    re.IGNORECASE,
+)
+
+_PRECLINICAL_TECH_RE = re.compile(
+    r"(?:\b(?:cadaver|cadaveric|biomechanic\w*|finite element|in vitro|"
+    r"murine|rabbit|porcine|animal model|surgical technique|technical note)\b|\brat\s)",
+    re.IGNORECASE,
+)
+
+PRIORITY_LABELS: dict[int, str] = {
+    0: "SR/MA y guías",
+    1: "ECA",
+    2: "Evidencia clínica intermedia",
+    3: "Estudio original clínico",
+    4: "Preclínico / técnico",
+}
+
 
 class PubMedClient:
-    """Cliente para consultar y filtrar artículos de COT en PubMed."""
+    """Cliente para consultar, filtrar y priorizar artículos de COT en PubMed."""
 
     def __init__(
         self,
@@ -52,6 +97,14 @@ class PubMedClient:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "COT-Journal-Review/1.0"})
 
+        self.last_esearch_count: int = 0
+        self.last_retmax: int = 500
+
+        raw_jp: dict[str, int] = self.config.get("journal_priority", {}) or {}
+        self._journal_priority_map: dict[str, int] = {
+            k.strip().lower(): int(v) for k, v in raw_jp.items()
+        }
+
     def _base_params(self) -> dict[str, str]:
         params = {"db": "pubmed", "tool": "cot_journal_review", "email": self.email}
         if self.api_key:
@@ -63,6 +116,11 @@ class PubMedClient:
         if not journals:
             return list(config_journals.values())
         return [config_journals.get(j, j) for j in journals]
+
+    def _journal_priority_rank(self, revista: str) -> int:
+        if not self._journal_priority_map:
+            return 3
+        return self._journal_priority_map.get((revista or "").strip().lower(), 3)
 
     def build_query(
         self,
@@ -76,11 +134,9 @@ class PubMedClient:
 
         parts: list[str] = []
 
-        # Filtro de revistas
         journal_clause = " OR ".join(f'"{tag}"[ta]' for tag in journal_tags)
         parts.append(f"({journal_clause})")
 
-        # Filtro opcional de temática
         if theme and theme != "Todas las temáticas":
             themes_map: dict[str, list[str]] = self.config.get("themes", {})
             keywords = themes_map.get(theme)
@@ -90,19 +146,16 @@ class PubMedClient:
                 theme_clause = " OR ".join(f'"{kw}"[tiab]' for kw in keywords)
                 parts.append(f"({theme_clause})")
 
-        # Modo opcional Publish Ahead of Print
         if pap_only:
             parts.append("aheadofprint[sb]")
 
         query = " AND ".join(parts)
 
-        # Exclusiones duras de tipos de publicación
         excluded_types: list[str] = self.config.get("excluded_pub_types", [])
         if excluded_types:
             excl_pt_clause = " OR ".join(f'"{pt}"[pt]' for pt in excluded_types)
             query = f"({query}) NOT ({excl_pt_clause})"
 
-        # Exclusiones por palabras clave en título
         excluded_title_kws: list[str] = self.config.get("excluded_title_keywords", [])
         if excluded_title_kws:
             excl_ti_clause = " OR ".join(f'"{kw}"[ti]' for kw in excluded_title_kws)
@@ -130,7 +183,13 @@ class PubMedClient:
         response = self.session.get(ESEARCH_URL, params=params, timeout=self.timeout)
         response.raise_for_status()
         data = response.json()
-        return data.get("esearchresult", {}).get("idlist", [])
+        result = data.get("esearchresult", {})
+        try:
+            self.last_esearch_count = int(result.get("count", 0))
+        except (TypeError, ValueError):
+            self.last_esearch_count = 0
+        self.last_retmax = retmax
+        return result.get("idlist", [])
 
     def efetch(self, pmids: list[str], batch_size: int = 100) -> list[dict[str, Any]]:
         if not pmids:
@@ -173,18 +232,15 @@ class PubMedClient:
             if not pmid:
                 continue
 
-            # Extraer abstract completo; descartar artículos sin abstract
             abstract = self._extract_abstract(article_el)
             if not abstract:
                 continue
 
-            # Extraer título y filtrar palabras clave excluidas
             titulo = self._itertext(article_el.find(".//Article/ArticleTitle"))
             titulo_lower = titulo.lower()
             if any(kw in titulo_lower for kw in excluded_title_kws):
                 continue
 
-            # Extraer tipos de publicación y filtrar tipos excluidos
             pub_types = [
                 self._itertext(pt_el)
                 for pt_el in article_el.findall(
@@ -197,26 +253,30 @@ class PubMedClient:
 
             doi = self._extract_doi(article_el)
             revista = (
-                self._text(article_el.find(".//MedlineCitation/MedlineJournalInfo/MedlineTA"))
+                self._text(
+                    article_el.find(".//MedlineCitation/MedlineJournalInfo/MedlineTA")
+                )
                 or self._text(article_el.find(".//Article/Journal/ISOAbbreviation"))
                 or self._text(article_el.find(".//Article/Journal/Title"))
             )
             fecha = self._extract_date(article_el)
             primer_autor = self._extract_first_author(article_el)
 
-            parsed.append(
-                {
-                    "pmid": pmid,
-                    "doi": doi,
-                    "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-                    "revista": revista,
-                    "fecha": fecha,
-                    "titulo": titulo,
-                    "primer_autor": primer_autor,
-                    "tipo_publicacion": pub_types,
-                    "abstract": abstract,
-                }
-            )
+            article_dict: dict[str, Any] = {
+                "pmid": pmid,
+                "doi": doi,
+                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                "revista": revista,
+                "fecha": fecha,
+                "titulo": titulo,
+                "primer_autor": primer_autor,
+                "tipo_publicacion": pub_types,
+                "abstract": abstract,
+            }
+            rank = self._priority_rank(article_dict)
+            article_dict["priority_rank"] = rank
+            article_dict["categoria_pubmed"] = PRIORITY_LABELS.get(rank, "Otro")
+            parsed.append(article_dict)
 
         return parsed
 
@@ -255,7 +315,6 @@ class PubMedClient:
         return ""
 
     def _extract_date(self, article_el: ET.Element) -> str:
-        # Priorizar PubDate; si falta día/mes completo, usar ArticleDate electrónica si existe
         pub_date = article_el.find(".//Article/Journal/JournalIssue/PubDate")
         if pub_date is not None:
             year = self._text(pub_date.find("Year"))
@@ -304,32 +363,47 @@ class PubMedClient:
     @staticmethod
     def _priority_rank(article: dict[str, Any]) -> int:
         """
-        0: Meta-Analysis / Systematic Review
-        1: Randomized Controlled Trial
-        2: Resto de artículos
+        Clasificación por nivel de evidencia (0 = mayor prioridad):
+        0: SR/MA y guías (excluyendo scoping/narrative reviews)
+        1: ECA (excluyendo non-randomized / quasi-randomized / pseudo-randomized)
+        2: Evidencia clínica intermedia (cohortes prospectivas, registros, multicéntricos...)
+        3: Resto de estudios originales clínicos
+        4: Preclínico / biomecánico / cadavérico / técnica quirúrgica
         """
-        pub_types_lower = {pt.lower() for pt in article.get("tipo_publicacion", [])}
-        title_lower = article.get("titulo", "").lower()
+        pub_types = article.get("tipo_publicacion", []) or []
+        pub_types_lower = {pt.lower() for pt in pub_types}
+        pub_types_joined = " ".join(pub_types)
+        title = article.get("titulo", "") or ""
+        combined = f"{pub_types_joined} {title}"
 
-        if (
-            "meta-analysis" in pub_types_lower
-            or "systematic review" in pub_types_lower
-            or "meta-analysis" in title_lower
-            or "systematic review" in title_lower
-            or "metaanálisis" in title_lower
-            or "revisión sistemática" in title_lower
-        ):
-            return 0
+        # Nivel 0: SR/MA y guías (siempre que no sea scoping ni revisión narrativa)
+        if not _SR_MA_EXCLUDE_RE.search(title):
+            if (
+                "meta-analysis" in pub_types_lower
+                or "systematic review" in pub_types_lower
+                or "practice guideline" in pub_types_lower
+                or "guideline" in pub_types_lower
+                or _SR_MA_INCLUDE_RE.search(combined)
+            ):
+                return 0
 
-        if (
-            "randomized controlled trial" in pub_types_lower
-            or "randomized controlled" in title_lower
-            or "randomised controlled" in title_lower
-            or "ensayo clínico aleatorizado" in title_lower
-        ):
-            return 1
+        # Nivel 1: ECA (excluyendo explícitamente no aleatorizados / cuasialeatorizados)
+        if not _RCT_EXCLUDE_RE.search(title):
+            if "randomized controlled trial" in pub_types_lower or _RCT_TITLE_RE.search(
+                title
+            ):
+                return 1
 
-        return 2
+        # Nivel 4: Preclínico / técnico (solo baja prioridad; no elimina)
+        if _PRECLINICAL_TECH_RE.search(title):
+            return 4
+
+        # Nivel 2: Evidencia clínica intermedia
+        if _CLINICAL_MID_RE.search(combined):
+            return 2
+
+        # Nivel 3: Resto de estudios originales clínicos
+        return 3
 
     def fetch_articles(
         self,
@@ -346,40 +420,97 @@ class PubMedClient:
 
         articles = self.efetch(pmids)
 
-        # Ordenar priorizando Meta-análisis/Revisiones sistemáticas y ECA,
-        # y luego por fecha y PMID descendentes.
+        # Ordenar por nivel de evidencia, prioridad de revista y PMID descendente.
         articles.sort(
             key=lambda art: (
-                self._priority_rank(art),
-                -(int(art["pmid"]) if art["pmid"].isdigit() else 0),
+                art.get("priority_rank", self._priority_rank(art)),
+                self._journal_priority_rank(art.get("revista", "")),
+                -(int(art["pmid"]) if str(art.get("pmid", "")).isdigit() else 0),
             )
         )
         return articles
 
 
+def build_balanced_pool(
+    articles: list[dict[str, Any]],
+    max_analyze: int,
+) -> list[dict[str, Any]]:
+    """
+    Construye una bolsa equilibrada de candidatos para el triaje editorial.
+    Reserva hasta la mitad para rango 0 (SR/MA y guías) y hasta la mitad para
+    rango 1 (ECA), reasignando cupos sobrantes entre ambos y rellenando el resto
+    con rango 2 y después 3/4.
+    """
+    pool_size = min(max(max_analyze * 4, 20), 25)
+    if len(articles) <= pool_size:
+        return list(articles)
+
+    buckets: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+    for art in articles:
+        rank = art.get("priority_rank")
+        if rank not in buckets:
+            rank = PubMedClient._priority_rank(art)
+            art["priority_rank"] = rank
+        buckets[rank].append(art)
+
+    half_0 = pool_size // 2
+    half_1 = pool_size - half_0
+
+    take_0 = min(len(buckets[0]), half_0)
+    take_1 = min(len(buckets[1]), half_1)
+
+    # Reasignar cupos no cubiertos entre rango 0 y rango 1
+    spare_0 = half_0 - take_0
+    spare_1 = half_1 - take_1
+
+    if spare_0 > 0 and len(buckets[1]) > take_1:
+        extra_1 = min(spare_0, len(buckets[1]) - take_1)
+        take_1 += extra_1
+    if spare_1 > 0 and len(buckets[0]) > take_0:
+        extra_0 = min(spare_1, len(buckets[0]) - take_0)
+        take_0 += extra_0
+
+    pool: list[dict[str, Any]] = []
+    seen_pmids: set[str] = set()
+
+    def _add_items(items: list[dict[str, Any]], limit: int | None = None) -> None:
+        count = 0
+        for item in items:
+            if len(pool) >= pool_size:
+                break
+            if limit is not None and count >= limit:
+                break
+            pmid = str(item.get("pmid", ""))
+            if pmid and pmid not in seen_pmids:
+                seen_pmids.add(pmid)
+                pool.append(item)
+                count += 1
+
+    _add_items(buckets[0], take_0)
+    _add_items(buckets[1], take_1)
+
+    # Rellenar huecos sobrantes primero con rango 2, luego 3 y finalmente 4
+    for rank in (2, 3, 4):
+        if len(pool) >= pool_size:
+            break
+        _add_items(buckets[rank])
+
+    return pool
+
+
 if __name__ == "__main__":
     client = PubMedClient()
 
-    print("=== Prueba A: Temática 'Hombro y Codo' en las 13 revistas (últimos 30 días) ===")
+    print("=== Prueba A: Temática 'Hombro y Codo' en todas las revistas (últimos 30 días) ===")
     articulos_hombro = client.fetch_articles(
         journals=None,
         theme="Hombro y Codo",
         days=30,
     )
     print(f"Total artículos encontrados (con abstract y filtrados): {len(articulos_hombro)}")
-    for idx, art in enumerate(articulos_hombro[:3], start=1):
+    pool = build_balanced_pool(articulos_hombro, max_analyze=5)
+    print(f"Bolsa equilibrada para triaje ({len(pool)} candidatos):")
+    for idx, art in enumerate(pool[:5], start=1):
         doi_str = art["doi"] or "Sin DOI"
-        print(f"  {idx}. [{art['revista']}] {art['titulo']}")
-        print(f"     DOI: {doi_str} | Tipo: {', '.join(art['tipo_publicacion'])}")
-
-    print("\n=== Prueba B: Solo revista 'JBJS' (todas las temáticas, últimos 30 días) ===")
-    articulos_jbjs = client.fetch_articles(
-        journals=["JBJS"],
-        theme="Todas las temáticas",
-        days=30,
-    )
-    print(f"Total artículos encontrados (con abstract y filtrados): {len(articulos_jbjs)}")
-    for idx, art in enumerate(articulos_jbjs[:3], start=1):
-        doi_str = art["doi"] or "Sin DOI"
-        print(f"  {idx}. [{art['revista']}] {art['titulo']}")
-        print(f"     DOI: {doi_str} | Tipo: {', '.join(art['tipo_publicacion'])}")
+        print(f"  {idx}. [Rango {art['priority_rank']} · {art['revista']}] {art['titulo']}")
+        print(f"     DOI: {doi_str}")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,8 +18,35 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 DB_PATH = BASE_DIR / "radar.db"
+
+PREFERRED_FREE_TIER_MODELS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
-FALLBACK_MODELS = ["gemini-4-hydrogen", "gemini-4-neon"]
+
+_NON_TEXT_MODEL_TOKENS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "audio",
+    "tts",
+    "aqa",
+    "lyria",
+    "genie",
+    "transcribe",
+    "image",
+    "nano-banana",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "decision",
+)
 
 SYSTEM_INSTRUCTION = """Eres un cirujano ortopédico y traumatólogo (COT) senior y revisor científico experto en medicina basada en la evidencia.
 Tu tarea es realizar un análisis crítico conciso, riguroso y clínicamente útil en español de un artículo científico a partir de sus metadatos y abstract de PubMed.
@@ -29,6 +57,20 @@ Reglas estrictas:
 3. Mantén un tono técnico, directo y orientado a la práctica clínica en Traumatología y Cirugía Ortopédica.
 4. Responde únicamente ajustándote al esquema JSON solicitado."""
 
+TRIAGE_SYSTEM_INSTRUCTION = """Eres el editor jefe de una revista de Cirugía Ortopédica y Traumatología (COT).
+Recibirás una lista de artículos candidatos recién publicados en PubMed y debes seleccionar los artículos con mayor valor clínico para un cirujano ortopédico.
+
+Criterios editoriales obligatorios:
+1. NO pongas metaanálisis o revisiones sistemáticas por delante de forma automática. Compara en igualdad de condiciones revisiones sistemáticas/metaanálisis (SR/MA), ensayos clínicos aleatorizados (ECA) y estudios prospectivos/registros de alto nivel con criterio clínico crítico.
+2. Prioriza:
+   - Impacto práctico real y capacidad de cambiar o confirmar una conducta quirúrgica o terapéutica.
+   - Robustez metodológica visible en el abstract (tamaño muestral adecuado, seguimiento suficiente, grupo control, número y calidad de estudios en SR/MA).
+   - Diversidad temática: evita elegir varios artículos repetidos sobre exactamente el mismo tema o intervención si hay otras contribuciones relevantes.
+3. Penaliza:
+   - Metaanálisis redundantes o basados en pocos estudios de baja calidad.
+   - Ensayos piloto minúsculos o trabajos sin una conclusión aplicable a la práctica clínica.
+4. Devuelve EXCLUSIVAMENTE PMIDs reales presentes en la lista recibida, sin repetir ninguno, ordenados de mayor a menor relevancia editorial.
+5. Para cada artículo seleccionado escribe un `motivo_seleccion` en español (1 sola frase concisa y clínica explicando por qué entra en la selección) y una `puntuacion_editorial` entera del 1 al 10."""
 
 OUTREACH_SYSTEM_INSTRUCTION = """Eres un cirujano ortopédico y traumatólogo (COT) senior y divulgador científico riguroso.
 Tu tarea es redactar dos piezas de divulgación médica profesional en español a partir de un artículo científico y su análisis crítico:
@@ -46,6 +88,27 @@ class OutreachDraft(BaseModel):
     guion_45s: str = Field(
         ...,
         description="Guion hablado de aproximadamente 45 segundos (100-120 palabras) en español.",
+    )
+
+
+class EditorialSelection(BaseModel):
+    pmid: str = Field(..., description="PMID exacto del artículo seleccionado.")
+    motivo_seleccion: str = Field(
+        ...,
+        description="1 frase breve en español explicando por qué entra en la selección editorial.",
+    )
+    puntuacion_editorial: int = Field(
+        ...,
+        ge=1,
+        le=10,
+        description="Puntuación editorial de relevancia clínica y metodológica (1 a 10).",
+    )
+
+
+class EditorialTriageResponse(BaseModel):
+    selecciones: list[EditorialSelection] = Field(
+        ...,
+        description="Lista ordenada de artículos seleccionados por criterio editorial.",
     )
 
 
@@ -127,6 +190,96 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def format_api_error(exc: Exception) -> str:
+    """Devuelve un mensaje limpio en español sin volcar JSON crudo de la API."""
+    code = getattr(exc, "code", None)
+    msg = str(exc)
+    msg_upper = msg.upper()
+
+    if code == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg_upper:
+        return (
+            "Límite de cuota alcanzado para este modelo (429). "
+            "Prueba a cambiar a otro modelo en «Configuración de API» o espera un minuto si es límite por minuto."
+        )
+    if code in (401, 403) or "401" in msg or "API_KEY_INVALID" in msg_upper or "UNAUTHENTICATED" in msg_upper:
+        return (
+            "La API Key de Gemini no es válida o no tiene acceso a este modelo (401/403). "
+            "Revísala en «Configuración de API»."
+        )
+    if code == 404 or "404" in msg or "NOT_FOUND" in msg_upper:
+        return (
+            "El modelo seleccionado no está disponible en tu cuenta (404). "
+            "Pulsa «Actualizar modelos» y elige otro en «Configuración de API»."
+        )
+    if code in (500, 503, 504) or "UNAVAILABLE" in msg_upper:
+        return (
+            "El modelo de Gemini está temporalmente saturado (503). "
+            "Prueba otro modelo en «Configuración de API» o inténtalo en unos segundos."
+        )
+    if isinstance(exc, RuntimeError):
+        return str(exc)
+    return (
+        "No se pudo completar la petición a Gemini. "
+        "Comprueba tu conexión o prueba con otro modelo en «Configuración de API»."
+    )
+
+
+def list_available_models(api_key: str) -> list[str]:
+    """
+    Consulta dinámicamente los modelos disponibles para la API Key que admitan generateContent,
+    filtrando modelos no textuales (embeddings, imagen, audio, TTS, Veo, Imagen, AQA, etc.).
+    """
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key:
+        return list(PREFERRED_FREE_TIER_MODELS)
+
+    client = genai.Client(api_key=cleaned_key)
+    valid_models: list[str] = []
+    seen: set[str] = set()
+
+    for m in client.models.list():
+        actions = getattr(m, "supported_actions", None)
+        if not actions:
+            actions = getattr(m, "supported_generation_methods", None) or []
+        actions_lower = {str(a).lower() for a in actions}
+        if actions_lower and "generatecontent" not in actions_lower:
+            continue
+
+        raw_name = getattr(m, "name", "") or ""
+        short_name = raw_name[7:] if raw_name.startswith("models/") else raw_name
+        short_lower = short_name.lower()
+
+        if not short_name or short_name in seen:
+            continue
+        if any(token in short_lower for token in _NON_TEXT_MODEL_TOKENS):
+            continue
+        if not (short_lower.startswith("gemini") or short_lower.startswith("gemma")):
+            continue
+
+        seen.add(short_name)
+        valid_models.append(short_name)
+
+    if not valid_models:
+        return list(PREFERRED_FREE_TIER_MODELS)
+
+    # Ordenar poniendo primero los modelos preferidos para Free Tier en su orden habitual
+    preferred_present = [m for m in PREFERRED_FREE_TIER_MODELS if m in seen]
+    preferred_set = set(preferred_present)
+    others = sorted(m for m in valid_models if m not in preferred_set)
+    return preferred_present + others
+
+
+def select_default_model(available_models: list[str]) -> str:
+    """Elige el primer modelo disponible de la lista de prioridad Free Tier."""
+    available_set = set(available_models)
+    for preferred in PREFERRED_FREE_TIER_MODELS:
+        if preferred in available_set:
+            return preferred
+    if available_models:
+        return available_models[0]
+    return DEFAULT_MODEL
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     """Inicializa la base de datos SQLite local con las tablas analyses, favorites y presets."""
     with sqlite3.connect(db_path) as conn:
@@ -190,10 +343,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
 
 def get_cached_analysis(pmid: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
     """Devuelve el análisis guardado en SQLite para un PMID, o None si no existe."""
+    init_db(db_path)
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT analysis_json FROM analyses WHERE pmid = ?",
-            (pmid,),
+            (str(pmid),),
         ).fetchone()
     if row is None:
         return None
@@ -430,7 +584,7 @@ def _get_genai_client(api_key: str | None = None) -> genai.Client:
     resolved_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
     if not resolved_key:
         raise RuntimeError(
-            "No se encontró una API Key de Gemini. Introdúcela en la barra lateral o configúrala en .env."
+            "No se encontró una API Key de Gemini. Introdúcela en «Configuración de API» o configúrala en .env."
         )
     return genai.Client(api_key=resolved_key)
 
@@ -440,10 +594,11 @@ def _generate_structured(
     system_instruction: str,
     schema: type[BaseModel],
     api_key: str | None = None,
-    model: str = DEFAULT_MODEL,
+    model_name: str | None = None,
     temperature: float = 0.2,
 ) -> BaseModel:
     client = _get_genai_client(api_key=api_key)
+    resolved_model = (model_name or "").strip() or DEFAULT_MODEL
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         response_mime_type="application/json",
@@ -451,29 +606,217 @@ def _generate_structured(
         temperature=temperature,
     )
 
-    candidate_models = [model] + [m for m in FALLBACK_MODELS if m != model]
-    response = None
-    last_error: Exception | None = None
-
-    for candidate in candidate_models:
-        try:
-            response = client.models.generate_content(
-                model=candidate,
-                contents=prompt,
-                config=config,
-            )
-            break
-        except genai_errors.APIError as exc:
-            last_error = exc
-            if getattr(exc, "code", None) not in (429, 500, 503, 504):
-                raise
-
-    if response is None:
-        raise last_error or RuntimeError("No se pudo obtener respuesta de Gemini.")
+    response = client.models.generate_content(
+        model=resolved_model,
+        contents=prompt,
+        config=config,
+    )
 
     if response.parsed is not None and isinstance(response.parsed, schema):
         return response.parsed
     return schema.model_validate_json(response.text)
+
+
+def _extract_compact_abstract(abstract: str, max_chars: int = 700) -> str:
+    """
+    Extrae preferentemente las secciones de resultados/conclusiones si existen;
+    en caso contrario, devuelve los primeros ~max_chars caracteres.
+    """
+    text = (abstract or "").strip()
+    if not text:
+        return ""
+
+    selected_lines: list[str] = []
+    for line in text.splitlines():
+        if re.match(
+            r"^\s*(?:RESULTS?|FINDINGS?|CONCLUSIONS?|CLINICAL RELEVANCE|RESULTADOS?|CONCLUSIONES?)\s*:",
+            line,
+            re.IGNORECASE,
+        ):
+            selected_lines.append(line.strip())
+
+    if selected_lines:
+        compact = " ".join(selected_lines)
+    else:
+        compact = " ".join(text.split())
+
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 1].rstrip() + "…"
+
+
+def _pool_stats(candidates: list[dict[str, Any]]) -> dict[str, int]:
+    stats = {"sr_ma": 0, "eca": 0, "cohort": 0, "other": 0}
+    for art in candidates:
+        rank = art.get("priority_rank", 3)
+        if rank == 0:
+            stats["sr_ma"] += 1
+        elif rank == 1:
+            stats["eca"] += 1
+        elif rank == 2:
+            stats["cohort"] += 1
+        else:
+            stats["other"] += 1
+    return stats
+
+
+def _balanced_interleaved_select(
+    candidates: list[dict[str, Any]],
+    max_analyze: int,
+    exclude_pmids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Reparto equilibrado automático intercalando rangos (0, 1, 0, 1...) y rellenando
+    luego con 2, 3 y 4 para evitar el corte ciego 0 > 1.
+    """
+    excluded = set(exclude_pmids or set())
+    buckets: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+
+    for art in candidates:
+        pmid = str(art.get("pmid", ""))
+        if not pmid or pmid in excluded:
+            continue
+        rank = art.get("priority_rank", 3)
+        if rank not in buckets:
+            rank = 3
+        buckets[rank].append(art)
+
+    chosen: list[dict[str, Any]] = []
+    idx_0 = 0
+    idx_1 = 0
+    turn = 0
+
+    # Intercalar rango 0 (SR/MA) y rango 1 (ECA)
+    while len(chosen) < max_analyze and (
+        idx_0 < len(buckets[0]) or idx_1 < len(buckets[1])
+    ):
+        if turn % 2 == 0:
+            if idx_0 < len(buckets[0]):
+                chosen.append(buckets[0][idx_0])
+                idx_0 += 1
+            elif idx_1 < len(buckets[1]):
+                chosen.append(buckets[1][idx_1])
+                idx_1 += 1
+        else:
+            if idx_1 < len(buckets[1]):
+                chosen.append(buckets[1][idx_1])
+                idx_1 += 1
+            elif idx_0 < len(buckets[0]):
+                chosen.append(buckets[0][idx_0])
+                idx_0 += 1
+        turn += 1
+
+    # Completar con rangos 2, 3 y 4 si aún faltan huecos
+    for rank in (2, 3, 4):
+        for art in buckets[rank]:
+            if len(chosen) >= max_analyze:
+                break
+            chosen.append(art)
+        if len(chosen) >= max_analyze:
+            break
+
+    return chosen
+
+
+def curate_top_articles(
+    candidates: list[dict[str, Any]],
+    max_analyze: int,
+    api_key: str | None = None,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    """
+    Triaje editorial en 1 sola llamada batch a Gemini sobre la bolsa equilibrada.
+    Devuelve:
+      - selected: lista de artículos elegidos (con 'motivo_seleccion' y 'puntuacion_editorial')
+      - used_fallback: True si se aplicó el reparto equilibrado automático
+      - fallback_reason: explicación limpia si se usó fallback
+      - pool_stats: conteo por categorías en la bolsa de candidatos
+    """
+    stats = _pool_stats(candidates)
+
+    if len(candidates) <= max_analyze:
+        selected = [dict(c) for c in candidates]
+        return {
+            "selected": selected,
+            "used_fallback": False,
+            "fallback_reason": "",
+            "pool_stats": stats,
+        }
+
+    by_pmid: dict[str, dict[str, Any]] = {
+        str(c["pmid"]): c for c in candidates if c.get("pmid")
+    }
+
+    lines: list[str] = [
+        f"Selecciona exactamente {max_analyze} artículos de los siguientes {len(candidates)} candidatos:\n"
+    ]
+    for c in candidates:
+        pmid = str(c["pmid"])
+        cat = c.get("categoria_pubmed") or ", ".join(c.get("tipo_publicacion", []))
+        excerpt = _extract_compact_abstract(c.get("abstract", ""), max_chars=700)
+        lines.append(
+            f"- PMID: {pmid}\n"
+            f"  Revista: {c.get('revista', '')} | Fecha: {c.get('fecha', '')} | Categoría: {cat}\n"
+            f"  Título: {c.get('titulo', '')}\n"
+            f"  Extracto: {excerpt}\n"
+        )
+    prompt = "\n".join(lines)
+
+    try:
+        triage_model = _generate_structured(
+            prompt=prompt,
+            system_instruction=TRIAGE_SYSTEM_INSTRUCTION,
+            schema=EditorialTriageResponse,
+            api_key=api_key,
+            model_name=model_name,
+            temperature=0.2,
+        )
+        assert isinstance(triage_model, EditorialTriageResponse)
+
+        selected: list[dict[str, Any]] = []
+        seen_pmids: set[str] = set()
+
+        for item in triage_model.selecciones:
+            pmid = str(item.pmid).strip()
+            if pmid in by_pmid and pmid not in seen_pmids:
+                seen_pmids.add(pmid)
+                enriched = dict(by_pmid[pmid])
+                enriched["motivo_seleccion"] = item.motivo_seleccion.strip()
+                enriched["puntuacion_editorial"] = int(item.puntuacion_editorial)
+                selected.append(enriched)
+            if len(selected) >= max_analyze:
+                break
+
+        # Si Gemini devolvió menos PMIDs válidos de los pedidos, completar con reparto equilibrado
+        if len(selected) < max_analyze:
+            needed = max_analyze - len(selected)
+            filler = _balanced_interleaved_select(
+                candidates, needed, exclude_pmids=seen_pmids
+            )
+            for art in filler:
+                enriched = dict(art)
+                enriched["motivo_seleccion"] = (
+                    "Completado por equilibrio metodológico entre SR/MA y ECA."
+                )
+                selected.append(enriched)
+
+        return {
+            "selected": selected,
+            "used_fallback": False,
+            "fallback_reason": "",
+            "pool_stats": stats,
+        }
+    except Exception as exc:
+        fallback_selected = [
+            dict(art)
+            for art in _balanced_interleaved_select(candidates, max_analyze)
+        ]
+        return {
+            "selected": fallback_selected,
+            "used_fallback": True,
+            "fallback_reason": format_api_error(exc),
+            "pool_stats": stats,
+        }
 
 
 def _build_article_prompt(article_dict: dict[str, Any]) -> str:
@@ -497,7 +840,8 @@ def analyze_article(
     article_dict: dict[str, Any],
     api_key: str | None = None,
     db_path: Path = DB_PATH,
-    model: str = DEFAULT_MODEL,
+    model_name: str | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """
     Analiza un artículo con Gemini (salida estructurada JSON) usando caché local en SQLite.
@@ -513,13 +857,14 @@ def analyze_article(
     if cached is not None:
         return cached
 
+    chosen_model = (model_name or model or "").strip() or DEFAULT_MODEL
     prompt = _build_article_prompt(article_dict)
     analysis_model = _generate_structured(
         prompt=prompt,
         system_instruction=SYSTEM_INSTRUCTION,
         schema=ArticleAnalysis,
         api_key=api_key,
-        model=model,
+        model_name=chosen_model,
         temperature=0.2,
     )
 
@@ -532,11 +877,13 @@ def generate_outreach_draft(
     article_dict: dict[str, Any],
     analysis_dict: dict[str, Any],
     api_key: str | None = None,
-    model: str = DEFAULT_MODEL,
+    model_name: str | None = None,
+    model: str | None = None,
 ) -> dict[str, str]:
     """
     Genera bajo demanda un borrador riguroso para LinkedIn y un guion corto de 45 segundos.
     """
+    chosen_model = (model_name or model or "").strip() or DEFAULT_MODEL
     prompt = (
         f"DATOS DEL ARTÍCULO:\n"
         f"- Revista: {article_dict.get('revista', '')}\n"
@@ -559,39 +906,32 @@ def generate_outreach_draft(
         system_instruction=OUTREACH_SYSTEM_INSTRUCTION,
         schema=OutreachDraft,
         api_key=api_key,
-        model=model,
+        model_name=chosen_model,
         temperature=0.4,
     )
     return draft_model.model_dump()
 
 
 if __name__ == "__main__":
-    from pubmed_client import PubMedClient
+    from pubmed_client import PubMedClient, build_balanced_pool
 
     init_db()
     pubmed = PubMedClient()
 
-    print("Descargando los 2 primeros artículos de 'Hombro y Codo' (últimos 30 días)...")
+    print("Descargando artículos de 'Hombro y Codo' (últimos 30 días)...")
     articles = pubmed.fetch_articles(
         journals=None,
         theme="Hombro y Codo",
         days=30,
-    )[:2]
+    )
+    pool = build_balanced_pool(articles, max_analyze=2)
+    triage = curate_top_articles(pool, max_analyze=2)
+    print(f"Triaje editorial (fallback={triage['used_fallback']}): {triage['pool_stats']}")
 
-    if not articles:
-        print("No se encontraron artículos.")
-    else:
-        for idx, art in enumerate(articles, start=1):
-            print("\n" + "=" * 80)
-            print(f"ARTÍCULO {idx} | PMID: {art['pmid']} | {art['revista']} ({art['fecha']})")
-            print(f"Título original: {art['titulo']}")
-            print(f"DOI: {art['doi'] or 'Sin DOI'}")
-            print("-" * 80)
-
-            result = analyze_article(art)
-            print(f"Titular clínico: {result['titular_clinico']}")
-            print(f"Tipo de estudio: {result['tipo_estudio']}")
-            print(f"Diseño y muestra: {result['diseno_y_muestra']}")
-            print(f"Resumen detallado:\n  {result['resumen_detallado']}")
-            print(f"Limitaciones y conclusión:\n  {result['limitaciones_y_conclusion']}")
-            print(f"Resumen corto:\n  {result['resumen_corto']}")
+    for idx, art in enumerate(triage["selected"], start=1):
+        print("\n" + "=" * 80)
+        print(f"ARTÍCULO {idx} | PMID: {art['pmid']} | {art['revista']} ({art['fecha']})")
+        print(f"Motivo selección: {art.get('motivo_seleccion', 'N/A')}")
+        result = analyze_article(art)
+        print(f"Titular clínico: {result['titular_clinico']}")
+        print(f"Tipo: {result['tipo_estudio']} | {result['diseno_y_muestra']}")

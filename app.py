@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,15 +13,21 @@ from dotenv import load_dotenv
 from streamlit_local_storage import LocalStorage
 
 from analyzer import (
+    PREFERRED_FREE_TIER_MODELS,
     analyze_article,
     create_preset,
+    curate_top_articles,
     delete_preset,
+    format_api_error,
     generate_outreach_draft,
+    get_cached_analysis,
     get_presets,
     init_db,
+    list_available_models,
+    select_default_model,
     update_preset,
 )
-from pubmed_client import PubMedClient
+from pubmed_client import PubMedClient, build_balanced_pool
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -27,6 +35,7 @@ init_db()
 
 LS_API_KEY = "cot_radar_api_key"
 LS_FAVORITES_KEY = "cot_radar_favorites"
+LS_MODEL_KEY = "cot_radar_model"
 
 st.set_page_config(
     page_title="Radar COT",
@@ -192,6 +201,21 @@ INK_AND_PAPER_CSS = """
         padding: 0.65rem 0 1rem 0;
         border-bottom: 2px solid #18181B;
         margin-bottom: 0.5rem;
+    }
+    .ink-triage-summary {
+        font-size: 0.82rem;
+        color: #52525B;
+        margin: 0.65rem 0 0.25rem 0;
+        line-height: 1.5;
+    }
+    .ink-selection-reason {
+        font-size: 0.84rem;
+        color: #8B2635;
+        background-color: #F6E9EB;
+        border-left: 2px solid #8B2635;
+        padding: 0.4rem 0.75rem;
+        margin: 0 0 1rem 0;
+        line-height: 1.45;
     }
 
     /* Entrada editorial de cada artículo (sin cajas ni sombras) */
@@ -461,6 +485,46 @@ def get_effective_api_key(stored_browser_key: str) -> str | None:
     return env_key or None
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _fetch_models_cached(key_hash: str, _api_key: str) -> list[str]:
+    del key_hash
+    return list_available_models(_api_key)
+
+
+def get_available_models(api_key: str | None) -> tuple[list[str], str]:
+    """Devuelve (lista_modelos, mensaje_error_opcional) usando caché por hash SHA-256."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return list(PREFERRED_FREE_TIER_MODELS), ""
+    key_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    try:
+        models = _fetch_models_cached(key_hash, cleaned)
+        return models or list(PREFERRED_FREE_TIER_MODELS), ""
+    except Exception as exc:
+        return list(PREFERRED_FREE_TIER_MODELS), format_api_error(exc)
+
+
+def _format_triage_summary(
+    selected_count: int,
+    pool_count: int,
+    pool_stats: dict[str, int],
+    used_fallback: bool,
+) -> str:
+    parts: list[str] = []
+    if pool_stats.get("sr_ma", 0):
+        parts.append(f"{pool_stats['sr_ma']} SR/MA")
+    if pool_stats.get("eca", 0):
+        parts.append(f"{pool_stats['eca']} ECA")
+    if pool_stats.get("cohort", 0):
+        parts.append(f"{pool_stats['cohort']} cohortes/registros")
+    if pool_stats.get("other", 0):
+        parts.append(f"{pool_stats['other']} otros")
+
+    breakdown = f" ({', '.join(parts)})" if parts else ""
+    prefix = "Selección equilibrada automática" if used_fallback else "Triaje editorial"
+    return f"{prefix}: {selected_count} elegidos entre {pool_count} candidatos{breakdown}"
+
+
 def execute_search(
     journals: list[str] | None,
     theme: str,
@@ -469,6 +533,7 @@ def execute_search(
     pap_only: bool,
     max_analyze: int,
     api_key: str | None,
+    model_name: str,
 ) -> None:
     if not api_key:
         st.error(
@@ -477,7 +542,7 @@ def execute_search(
         return
 
     client = PubMedClient()
-    with st.spinner("Consultando PubMed y ordenando por nivel de evidencia..."):
+    with st.spinner("Consultando PubMed y clasificando candidatos..."):
         try:
             articles = client.fetch_articles(
                 journals=journals,
@@ -492,6 +557,19 @@ def execute_search(
     st.session_state["search_executed"] = True
     st.session_state["fetched_articles"] = articles
     st.session_state["analyzed_map"] = {}
+    st.session_state["selected_order"] = []
+    st.session_state["selection_reasons"] = {}
+    st.session_state["triage_summary"] = ""
+    st.session_state["triage_fallback_notice"] = ""
+
+    if client.last_esearch_count > client.last_retmax:
+        st.session_state["esearch_truncated_warning"] = (
+            f"PubMed encontró {client.last_esearch_count} artículos en este periodo; "
+            f"se han descargado los {client.last_retmax} más recientes. "
+            "Acota el intervalo o las revistas si necesitas cobertura exhaustiva."
+        )
+    else:
+        st.session_state["esearch_truncated_warning"] = ""
 
     total_journals = len(load_config().get("journals", {}))
     journals_desc = f"{total_journals} revistas" if not journals else ", ".join(journals)
@@ -501,23 +579,71 @@ def execute_search(
     )
 
     if articles:
-        to_analyze = articles[:max_analyze]
-        progress_bar = st.progress(
-            0, text=f"Analizando 0 de {len(to_analyze)} artículos..."
-        )
-        for i, art in enumerate(to_analyze, start=1):
-            progress_bar.progress(
-                (i - 1) / len(to_analyze),
-                text=f"Analizando {i} de {len(to_analyze)} · {art['revista']}",
+        pool = build_balanced_pool(articles, max_analyze=max_analyze)
+        with st.spinner(
+            f"Realizando triaje editorial entre {len(pool)} candidatos con {model_name}..."
+        ):
+            triage = curate_top_articles(
+                pool,
+                max_analyze=max_analyze,
+                api_key=api_key,
+                model_name=model_name,
             )
-            try:
-                analysis = analyze_article(art, api_key=api_key)
-                st.session_state["analyzed_map"][str(art["pmid"])] = analysis
-            except Exception as exc:
-                st.error(f"No se pudo analizar PMID {art['pmid']}: {exc}")
+
+        selected_articles = triage["selected"]
+        st.session_state["selected_order"] = [
+            str(art["pmid"]) for art in selected_articles
+        ]
+        st.session_state["selection_reasons"] = {
+            str(art["pmid"]): art.get("motivo_seleccion", "")
+            for art in selected_articles
+            if art.get("motivo_seleccion")
+        }
+        st.session_state["triage_summary"] = _format_triage_summary(
+            selected_count=len(selected_articles),
+            pool_count=len(pool),
+            pool_stats=triage["pool_stats"],
+            used_fallback=triage["used_fallback"],
+        )
+        if triage["used_fallback"]:
+            st.session_state["triage_fallback_notice"] = (
+                f"El triaje editorial con IA no pudo completarse ({triage['fallback_reason']}) "
+                "Se aplicó un reparto equilibrado automático intercalando SR/MA y ECA."
+            )
+
+        progress_bar = st.progress(
+            0, text=f"Analizando 0 de {len(selected_articles)} artículos..."
+        )
+        made_api_call = False
+        for i, art in enumerate(selected_articles, start=1):
+            pmid = str(art["pmid"])
+            was_cached = get_cached_analysis(pmid) is not None
             progress_bar.progress(
-                i / len(to_analyze),
-                text=f"Completados {i} de {len(to_analyze)} artículos.",
+                (i - 1) / len(selected_articles),
+                text=(
+                    f"Recuperando caché {i} de {len(selected_articles)} · {art['revista']}"
+                    if was_cached
+                    else f"Analizando {i} de {len(selected_articles)} · {art['revista']}"
+                ),
+            )
+            if not was_cached and made_api_call:
+                time.sleep(1)
+            try:
+                analysis = analyze_article(
+                    art,
+                    api_key=api_key,
+                    model_name=model_name,
+                )
+                st.session_state["analyzed_map"][pmid] = analysis
+                if not was_cached:
+                    made_api_call = True
+            except Exception as exc:
+                st.error(f"PMID {pmid}: {format_api_error(exc)}")
+                if not was_cached:
+                    made_api_call = True
+            progress_bar.progress(
+                i / len(selected_articles),
+                text=f"Completados {i} de {len(selected_articles)} artículos.",
             )
         progress_bar.empty()
 
@@ -526,9 +652,11 @@ def render_article_entry(
     article: dict[str, Any],
     analysis: dict[str, Any],
     api_key: str | None,
+    model_name: str,
     key_prefix: str,
     favorite_pmids: set[str],
     local_storage: LocalStorage,
+    selection_reason: str = "",
 ) -> None:
     pmid = str(article["pmid"])
     is_fav = pmid in favorite_pmids
@@ -540,6 +668,12 @@ def render_article_entry(
     fecha = article.get("fecha", "") or "Sin fecha"
     author = article.get("primer_autor", "")
     author_suffix = f" — {author} et al." if author else ""
+
+    reason_html = (
+        f'<div class="ink-selection-reason"><strong>Criterio editorial:</strong> {selection_reason}</div>'
+        if selection_reason
+        else ""
+    )
 
     # Bloque editorial limpio sin cajas ni sombras
     st.markdown(
@@ -554,6 +688,7 @@ def render_article_entry(
         "</div>"
         f'<h2 class="ink-headline">{analysis.get("titular_clinico", "")}</h2>'
         f'<div class="ink-orig-citation">{article.get("titulo", "")}{author_suffix}</div>'
+        f"{reason_html}"
         '<div class="ink-section-head">Resumen y resultados</div>'
         f'<div class="ink-prose">{analysis.get("resumen_detallado", "")}</div>'
         '<div class="ink-critique">'
@@ -618,12 +753,15 @@ def render_article_entry(
                     with st.spinner("Redactando borrador de divulgación..."):
                         try:
                             draft = generate_outreach_draft(
-                                article, analysis, api_key=api_key
+                                article,
+                                analysis,
+                                api_key=api_key,
+                                model_name=model_name,
                             )
                             st.session_state[draft_key] = draft
                             st.rerun()
                         except Exception as exc:
-                            st.error(f"Error al generar el borrador: {exc}")
+                            st.error(format_api_error(exc))
         else:
             st.markdown('<div class="ink-section-head">LinkedIn</div>', unsafe_allow_html=True)
             st.text_area(
@@ -657,12 +795,15 @@ def render_article_entry(
                     with st.spinner("Regenerando borrador..."):
                         try:
                             draft = generate_outreach_draft(
-                                article, analysis, api_key=api_key
+                                article,
+                                analysis,
+                                api_key=api_key,
+                                model_name=model_name,
                             )
                             st.session_state[draft_key] = draft
                             st.rerun()
                         except Exception as exc:
-                            st.error(f"Error al regenerar el borrador: {exc}")
+                            st.error(format_api_error(exc))
 
     # Filete horizontal fino entre artículos
     st.markdown('<hr class="ink-divider">', unsafe_allow_html=True)
@@ -675,6 +816,16 @@ if "fetched_articles" not in st.session_state:
     st.session_state["fetched_articles"] = []
 if "analyzed_map" not in st.session_state:
     st.session_state["analyzed_map"] = {}
+if "selected_order" not in st.session_state:
+    st.session_state["selected_order"] = []
+if "selection_reasons" not in st.session_state:
+    st.session_state["selection_reasons"] = {}
+if "triage_summary" not in st.session_state:
+    st.session_state["triage_summary"] = ""
+if "triage_fallback_notice" not in st.session_state:
+    st.session_state["triage_fallback_notice"] = ""
+if "esearch_truncated_warning" not in st.session_state:
+    st.session_state["esearch_truncated_warning"] = ""
 if "last_search_meta" not in st.session_state:
     st.session_state["last_search_meta"] = ""
 
@@ -682,6 +833,10 @@ localS = LocalStorage(key="cot_radar_local_storage")
 
 raw_browser_key = localS.getItem(LS_API_KEY)
 stored_browser_key = raw_browser_key.strip() if isinstance(raw_browser_key, str) else ""
+raw_browser_model = localS.getItem(LS_MODEL_KEY)
+stored_browser_model = (
+    raw_browser_model.strip() if isinstance(raw_browser_model, str) else ""
+)
 
 config = load_config()
 themes_list = list(config.get("themes", {}).keys())
@@ -836,12 +991,47 @@ with st.sidebar:
                 stored_browser_key = ""
                 st.caption("Clave eliminada de este navegador.")
 
+        effective_api_key = get_effective_api_key(stored_browser_key)
+        available_models, models_error = get_available_models(effective_api_key)
+        if models_error:
+            st.caption(f"Lista de respaldo activa: {models_error}")
+
+        preferred_model = (
+            st.session_state.get("selected_model")
+            or stored_browser_model
+            or select_default_model(available_models)
+        )
+        if preferred_model not in available_models:
+            preferred_model = select_default_model(available_models)
+
+        selected_model = st.selectbox(
+            "Modelo de IA",
+            options=available_models,
+            index=available_models.index(preferred_model),
+            key="sidebar_model_selectbox",
+        )
+        st.session_state["selected_model"] = selected_model
+        if selected_model != stored_browser_model:
+            localS.setItem(
+                LS_MODEL_KEY,
+                selected_model,
+                key=_next_ls_key("ls_set_model"),
+            )
+            stored_browser_model = selected_model
+
+        if st.button(
+            "Actualizar modelos",
+            key="refresh_models_btn",
+            use_container_width=True,
+            type="secondary",
+        ):
+            _fetch_models_cached.clear()
+            st.rerun()
+
         st.markdown(
             "<small><a href='https://aistudio.google.com/apikey' target='_blank' style='color:#8B2635;text-decoration:none;'>Google AI Studio ↗</a></small>",
             unsafe_allow_html=True,
         )
-
-effective_api_key = get_effective_api_key(stored_browser_key)
 
 # -------------------- CABECERA EDITORIAL --------------------
 st.markdown(
@@ -872,6 +1062,7 @@ with tab_radar:
                 pap_only=pap_only,
                 max_analyze=max_analyze,
                 api_key=effective_api_key,
+                model_name=selected_model,
             )
 
     # Barra de accesos rápidos desde SQLite
@@ -911,6 +1102,7 @@ with tab_radar:
                             pap_only=preset["pap_only"],
                             max_analyze=preset["max_analyze"],
                             api_key=effective_api_key,
+                            model_name=selected_model,
                         )
                         st.rerun()
     else:
@@ -1122,14 +1314,33 @@ with tab_radar:
                 unsafe_allow_html=True,
             )
 
+        if st.session_state.get("esearch_truncated_warning"):
+            st.warning(st.session_state["esearch_truncated_warning"])
+
         if len(articles) == 0:
             st.warning(
                 "No se han indexado artículos de investigación original verificables en el índice de este periodo"
             )
         else:
-            analyzed_articles = [
-                art for art in articles if str(art["pmid"]) in analyzed_map
-            ]
+            articles_by_pmid = {str(art["pmid"]): art for art in articles}
+            selected_order: list[str] = st.session_state.get("selected_order", [])
+            selection_reasons: dict[str, str] = st.session_state.get(
+                "selection_reasons", {}
+            )
+
+            # Mantener el orden del triaje editorial para los elegidos y añadir al final los analizados bajo demanda
+            analyzed_articles: list[dict[str, Any]] = []
+            added_pmids: set[str] = set()
+            for pmid in selected_order:
+                if pmid in analyzed_map and pmid in articles_by_pmid:
+                    analyzed_articles.append(articles_by_pmid[pmid])
+                    added_pmids.add(pmid)
+            for art in articles:
+                pmid = str(art["pmid"])
+                if pmid in analyzed_map and pmid not in added_pmids:
+                    analyzed_articles.append(art)
+                    added_pmids.add(pmid)
+
             other_articles = [
                 art for art in articles if str(art["pmid"]) not in analyzed_map
             ]
@@ -1142,14 +1353,26 @@ with tab_radar:
                 unsafe_allow_html=True,
             )
 
+            if st.session_state.get("triage_summary"):
+                st.markdown(
+                    f'<div class="ink-triage-summary">{st.session_state["triage_summary"]}</div>',
+                    unsafe_allow_html=True,
+                )
+
+            if st.session_state.get("triage_fallback_notice"):
+                st.info(st.session_state["triage_fallback_notice"])
+
             for art in analyzed_articles:
+                pmid = str(art["pmid"])
                 render_article_entry(
                     article=art,
-                    analysis=analyzed_map[str(art["pmid"])],
+                    analysis=analyzed_map[pmid],
                     api_key=effective_api_key,
+                    model_name=selected_model,
                     key_prefix="radar",
                     favorite_pmids=favorite_pmids,
                     local_storage=localS,
+                    selection_reason=selection_reasons.get(pmid, ""),
                 )
 
             if other_articles:
@@ -1197,12 +1420,14 @@ with tab_radar:
                                 with st.spinner("Analizando artículo..."):
                                     try:
                                         res = analyze_article(
-                                            art, api_key=effective_api_key
+                                            art,
+                                            api_key=effective_api_key,
+                                            model_name=selected_model,
                                         )
                                         st.session_state["analyzed_map"][pmid] = res
                                         st.rerun()
                                     except Exception as exc:
-                                        st.error(f"Error al analizar: {exc}")
+                                        st.error(format_api_error(exc))
                     st.markdown('<hr class="ink-divider" style="margin-top:0.85rem;">', unsafe_allow_html=True)
 
 # -------------------- PESTAÑA 2: MIS FAVORITOS --------------------
@@ -1226,6 +1451,7 @@ with tab_favs:
                 article=fav,
                 analysis=fav["analysis"],
                 api_key=effective_api_key,
+                model_name=selected_model,
                 key_prefix="favs",
                 favorite_pmids=fav_pmids_set,
                 local_storage=localS,
