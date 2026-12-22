@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -588,14 +589,86 @@ def _get_genai_client(api_key: str | None = None) -> genai.Client:
     return genai.Client(api_key=resolved_key)
 
 
-def _generate_structured(
+def _is_retryable_server_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    msg_upper = str(exc).upper()
+    return (
+        code in (500, 503, 504)
+        or "503" in msg_upper
+        or "500" in msg_upper
+        or "UNAVAILABLE" in msg_upper
+        or "OVERLOADED" in msg_upper
+    )
+
+
+def _is_zero_quota_429(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    msg_lower = str(exc).lower()
+    is_429 = code == 429 or "429" in msg_lower or "resource_exhausted" in msg_lower
+    return is_429 and ("limit: 0" in msg_lower or "limit:0" in msg_lower)
+
+
+def _build_fallback_candidates(
+    primary_model: str,
+    available_models: list[str] | None = None,
+    api_key: str | None = None,
+    max_fallbacks: int = 2,
+) -> list[str]:
+    """
+    Construye [primary_model] + hasta max_fallbacks modelos de respaldo
+    priorizando modelos Flash/Lite/Hydrogen disponibles en la cuenta del usuario.
+    """
+    candidates: list[str] = [primary_model]
+    seen: set[str] = {primary_model}
+
+    pool = list(available_models) if available_models else []
+    if not pool:
+        try:
+            pool = list_available_models(api_key or os.getenv("GEMINI_API_KEY", ""))
+        except Exception:
+            pool = list(PREFERRED_FREE_TIER_MODELS)
+
+    pool_set = set(pool)
+
+    # 1. Priorizar modelos de PREFERRED_FREE_TIER_MODELS presentes en la lista del usuario
+    ordered_backups: list[str] = [
+        m for m in PREFERRED_FREE_TIER_MODELS if m in pool_set and m not in seen
+    ]
+    # 2. Luego otros modelos Flash/Lite/Hydrogen de la lista del usuario
+    for m in pool:
+        ml = m.lower()
+        if m not in seen and m not in ordered_backups:
+            if any(tok in ml for tok in ("flash", "lite", "hydrogen")):
+                ordered_backups.append(m)
+    # 3. Como último recurso, otros modelos disponibles
+    for m in pool:
+        if m not in seen and m not in ordered_backups:
+            ordered_backups.append(m)
+
+    for backup in ordered_backups[:max_fallbacks]:
+        candidates.append(backup)
+        seen.add(backup)
+
+    return candidates
+
+
+def _generate_structured_with_fallback(
     prompt: str,
     system_instruction: str,
     schema: type[BaseModel],
     api_key: str | None = None,
     model_name: str | None = None,
+    available_models: list[str] | None = None,
     temperature: float = 0.2,
-) -> BaseModel:
+    retry_delays: tuple[int, ...] = (2, 4),
+    max_fallbacks: int = 2,
+) -> tuple[BaseModel, str]:
+    """
+    Llama a Gemini con salida estructurada aplicando:
+    - Hasta 2 reintentos con espera progresiva (2s, 4s) ante errores temporales 503/500/overloaded.
+    - Cambio automático a hasta 2 modelos de respaldo si persiste 503 o si hay 429 con limit: 0.
+    Devuelve (modelo_pydantic_validado, model_used).
+    """
     client = _get_genai_client(api_key=api_key)
     resolved_model = (model_name or "").strip() or DEFAULT_MODEL
     config = types.GenerateContentConfig(
@@ -605,15 +678,68 @@ def _generate_structured(
         temperature=temperature,
     )
 
-    response = client.models.generate_content(
-        model=resolved_model,
-        contents=prompt,
-        config=config,
+    candidate_models = _build_fallback_candidates(
+        primary_model=resolved_model,
+        available_models=available_models,
+        api_key=api_key,
+        max_fallbacks=max_fallbacks,
     )
 
-    if response.parsed is not None and isinstance(response.parsed, schema):
-        return response.parsed
-    return schema.model_validate_json(response.text)
+    last_error: Exception | None = None
+
+    for idx, candidate in enumerate(candidate_models):
+        has_next_model = idx + 1 < len(candidate_models)
+        total_attempts = 1 + len(retry_delays)
+
+        for attempt in range(total_attempts):
+            try:
+                response = client.models.generate_content(
+                    model=candidate,
+                    contents=prompt,
+                    config=config,
+                )
+                if response.parsed is not None and isinstance(response.parsed, schema):
+                    return response.parsed, candidate
+                return schema.model_validate_json(response.text), candidate
+            except Exception as exc:
+                last_error = exc
+                if _is_zero_quota_429(exc):
+                    # Sin cuota gratuita en este modelo concreto: saltar directo al respaldo
+                    if has_next_model:
+                        break
+                    raise
+                if _is_retryable_server_error(exc):
+                    if attempt < len(retry_delays):
+                        time.sleep(retry_delays[attempt])
+                        continue
+                    if has_next_model:
+                        break
+                    raise
+                # Otros errores (ej. 401/403 o 429 por minuto general): fallar sin bucle inútil
+                raise
+
+    raise last_error or RuntimeError("No se pudo obtener respuesta de Gemini.")
+
+
+def _generate_structured(
+    prompt: str,
+    system_instruction: str,
+    schema: type[BaseModel],
+    api_key: str | None = None,
+    model_name: str | None = None,
+    available_models: list[str] | None = None,
+    temperature: float = 0.2,
+) -> BaseModel:
+    parsed, _ = _generate_structured_with_fallback(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        schema=schema,
+        api_key=api_key,
+        model_name=model_name,
+        available_models=available_models,
+        temperature=temperature,
+    )
+    return parsed
 
 
 def _extract_compact_abstract(abstract: str, max_chars: int = 700) -> str:
@@ -722,6 +848,7 @@ def curate_top_articles(
     max_analyze: int,
     api_key: str | None = None,
     model_name: str | None = None,
+    available_models: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Triaje editorial en 1 sola llamada batch a Gemini sobre la bolsa equilibrada.
@@ -730,8 +857,10 @@ def curate_top_articles(
       - used_fallback: True si se aplicó el reparto equilibrado automático
       - fallback_reason: explicación limpia si se usó fallback
       - pool_stats: conteo por categorías en la bolsa de candidatos
+      - model_used: modelo real que completó el triaje (o '' si no se llamó a la API)
     """
     stats = _pool_stats(candidates)
+    requested_model = (model_name or "").strip() or DEFAULT_MODEL
 
     if len(candidates) <= max_analyze:
         selected = [dict(c) for c in candidates]
@@ -740,6 +869,7 @@ def curate_top_articles(
             "used_fallback": False,
             "fallback_reason": "",
             "pool_stats": stats,
+            "model_used": "",
         }
 
     by_pmid: dict[str, dict[str, Any]] = {
@@ -762,12 +892,13 @@ def curate_top_articles(
     prompt = "\n".join(lines)
 
     try:
-        triage_model = _generate_structured(
+        triage_model, model_used = _generate_structured_with_fallback(
             prompt=prompt,
             system_instruction=TRIAGE_SYSTEM_INSTRUCTION,
             schema=EditorialTriageResponse,
             api_key=api_key,
-            model_name=model_name,
+            model_name=requested_model,
+            available_models=available_models,
             temperature=0.2,
         )
         assert isinstance(triage_model, EditorialTriageResponse)
@@ -804,6 +935,7 @@ def curate_top_articles(
             "used_fallback": False,
             "fallback_reason": "",
             "pool_stats": stats,
+            "model_used": model_used,
         }
     except Exception as exc:
         fallback_selected = [
@@ -815,6 +947,7 @@ def curate_top_articles(
             "used_fallback": True,
             "fallback_reason": format_api_error(exc),
             "pool_stats": stats,
+            "model_used": "",
         }
 
 
@@ -841,10 +974,12 @@ def analyze_article(
     db_path: Path = DB_PATH,
     model_name: str | None = None,
     model: str | None = None,
+    available_models: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Analiza un artículo con Gemini (salida estructurada JSON) usando caché local en SQLite.
     Si el PMID ya existe en radar.db, devuelve el análisis guardado sin llamar a la API.
+    Incluye 'model_used' con el modelo real que completó la petición.
     """
     init_db(db_path)
 
@@ -858,16 +993,18 @@ def analyze_article(
 
     chosen_model = (model_name or model or "").strip() or DEFAULT_MODEL
     prompt = _build_article_prompt(article_dict)
-    analysis_model = _generate_structured(
+    analysis_model, model_used = _generate_structured_with_fallback(
         prompt=prompt,
         system_instruction=SYSTEM_INSTRUCTION,
         schema=ArticleAnalysis,
         api_key=api_key,
         model_name=chosen_model,
+        available_models=available_models,
         temperature=0.2,
     )
 
     analysis_dict = analysis_model.model_dump()
+    analysis_dict["model_used"] = model_used
     save_analysis(article_dict, analysis_dict, db_path=db_path)
     return analysis_dict
 
@@ -878,6 +1015,7 @@ def generate_outreach_draft(
     api_key: str | None = None,
     model_name: str | None = None,
     model: str | None = None,
+    available_models: list[str] | None = None,
 ) -> dict[str, str]:
     """
     Genera bajo demanda un borrador riguroso para LinkedIn y un guion corto de 45 segundos.
@@ -900,15 +1038,18 @@ def generate_outreach_draft(
         f"ABSTRACT ORIGINAL:\n{article_dict.get('abstract', 'No proporcionado (básate solo en el análisis previo).')}"
     )
 
-    draft_model = _generate_structured(
+    draft_model, model_used = _generate_structured_with_fallback(
         prompt=prompt,
         system_instruction=OUTREACH_SYSTEM_INSTRUCTION,
         schema=OutreachDraft,
         api_key=api_key,
         model_name=chosen_model,
+        available_models=available_models,
         temperature=0.4,
     )
-    return draft_model.model_dump()
+    result = draft_model.model_dump()
+    result["model_used"] = model_used
+    return result
 
 
 if __name__ == "__main__":

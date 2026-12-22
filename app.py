@@ -16,8 +16,10 @@ from streamlit_local_storage import LocalStorage
 import analyzer as _analyzer_mod
 import pubmed_client as _pubmed_client_mod
 
-if not hasattr(_analyzer_mod, "PREFERRED_FREE_TIER_MODELS") or not hasattr(
-    _analyzer_mod, "curate_top_articles"
+if (
+    not hasattr(_analyzer_mod, "PREFERRED_FREE_TIER_MODELS")
+    or not hasattr(_analyzer_mod, "curate_top_articles")
+    or not hasattr(_analyzer_mod, "_generate_structured_with_fallback")
 ):
     importlib.reload(_analyzer_mod)
 if not hasattr(_pubmed_client_mod, "build_balanced_pool"):
@@ -227,6 +229,13 @@ INK_AND_PAPER_CSS = """
         padding: 0.4rem 0.75rem;
         margin: 0 0 1rem 0;
         line-height: 1.45;
+    }
+    .ink-fallback-note {
+        font-size: 0.76rem;
+        color: #71717A;
+        font-style: italic;
+        margin: 0.25rem 0 0.75rem 0;
+        line-height: 1.4;
     }
 
     /* Entrada editorial de cada artículo (sin cajas ni sombras) */
@@ -545,6 +554,7 @@ def execute_search(
     max_analyze: int,
     api_key: str | None,
     model_name: str,
+    available_models: list[str] | None = None,
 ) -> None:
     if not api_key:
         st.error(
@@ -572,6 +582,8 @@ def execute_search(
     st.session_state["selection_reasons"] = {}
     st.session_state["triage_summary"] = ""
     st.session_state["triage_fallback_notice"] = ""
+    st.session_state["triage_model_notice"] = ""
+    st.session_state["article_model_notices"] = {}
 
     if client.last_esearch_count > client.last_retmax:
         st.session_state["esearch_truncated_warning"] = (
@@ -599,6 +611,7 @@ def execute_search(
                 max_analyze=max_analyze,
                 api_key=api_key,
                 model_name=model_name,
+                available_models=available_models,
             )
 
         selected_articles = triage["selected"]
@@ -616,6 +629,11 @@ def execute_search(
             pool_stats=triage["pool_stats"],
             used_fallback=triage["used_fallback"],
         )
+        triage_model_used = triage.get("model_used", "")
+        if not triage["used_fallback"] and triage_model_used and triage_model_used != model_name:
+            st.session_state["triage_model_notice"] = (
+                f"Triaje editorial realizado con {triage_model_used} por saturación temporal de {model_name}."
+            )
         if triage["used_fallback"]:
             st.session_state["triage_fallback_notice"] = (
                 f"El triaje editorial con IA no pudo completarse ({triage['fallback_reason']}) "
@@ -644,8 +662,14 @@ def execute_search(
                     art,
                     api_key=api_key,
                     model_name=model_name,
+                    available_models=available_models,
                 )
                 st.session_state["analyzed_map"][pmid] = analysis
+                model_used = analysis.get("model_used", "")
+                if not was_cached and model_used and model_used != model_name:
+                    st.session_state["article_model_notices"][pmid] = (
+                        f"Analizado con {model_used} por saturación temporal de {model_name}."
+                    )
                 if not was_cached:
                     made_api_call = True
             except Exception as exc:
@@ -668,6 +692,8 @@ def render_article_entry(
     favorite_pmids: set[str],
     local_storage: LocalStorage,
     selection_reason: str = "",
+    model_notice: str = "",
+    available_models: list[str] | None = None,
 ) -> None:
     pmid = str(article["pmid"])
     is_fav = pmid in favorite_pmids
@@ -685,6 +711,11 @@ def render_article_entry(
         if selection_reason
         else ""
     )
+    notice_html = (
+        f'<div class="ink-fallback-note">{model_notice}</div>'
+        if model_notice
+        else ""
+    )
 
     # Bloque editorial limpio sin cajas ni sombras
     st.markdown(
@@ -700,6 +731,7 @@ def render_article_entry(
         f'<h2 class="ink-headline">{analysis.get("titular_clinico", "")}</h2>'
         f'<div class="ink-orig-citation">{article.get("titulo", "")}{author_suffix}</div>'
         f"{reason_html}"
+        f"{notice_html}"
         '<div class="ink-section-head">Resumen y resultados</div>'
         f'<div class="ink-prose">{analysis.get("resumen_detallado", "")}</div>'
         '<div class="ink-critique">'
@@ -768,6 +800,7 @@ def render_article_entry(
                                 analysis,
                                 api_key=api_key,
                                 model_name=model_name,
+                                available_models=available_models,
                             )
                             st.session_state[draft_key] = draft
                             st.rerun()
@@ -810,6 +843,7 @@ def render_article_entry(
                                 analysis,
                                 api_key=api_key,
                                 model_name=model_name,
+                                available_models=available_models,
                             )
                             st.session_state[draft_key] = draft
                             st.rerun()
@@ -835,6 +869,10 @@ if "triage_summary" not in st.session_state:
     st.session_state["triage_summary"] = ""
 if "triage_fallback_notice" not in st.session_state:
     st.session_state["triage_fallback_notice"] = ""
+if "triage_model_notice" not in st.session_state:
+    st.session_state["triage_model_notice"] = ""
+if "article_model_notices" not in st.session_state:
+    st.session_state["article_model_notices"] = {}
 if "esearch_truncated_warning" not in st.session_state:
     st.session_state["esearch_truncated_warning"] = ""
 if "last_search_meta" not in st.session_state:
@@ -1074,6 +1112,7 @@ with tab_radar:
                 max_analyze=max_analyze,
                 api_key=effective_api_key,
                 model_name=selected_model,
+                available_models=available_models,
             )
 
     # Barra de accesos rápidos desde SQLite
@@ -1114,6 +1153,7 @@ with tab_radar:
                             max_analyze=preset["max_analyze"],
                             api_key=effective_api_key,
                             model_name=selected_model,
+                            available_models=available_models,
                         )
                         st.rerun()
     else:
@@ -1370,9 +1410,18 @@ with tab_radar:
                     unsafe_allow_html=True,
                 )
 
+            if st.session_state.get("triage_model_notice"):
+                st.markdown(
+                    f'<div class="ink-fallback-note">{st.session_state["triage_model_notice"]}</div>',
+                    unsafe_allow_html=True,
+                )
+
             if st.session_state.get("triage_fallback_notice"):
                 st.info(st.session_state["triage_fallback_notice"])
 
+            article_model_notices: dict[str, str] = st.session_state.get(
+                "article_model_notices", {}
+            )
             for art in analyzed_articles:
                 pmid = str(art["pmid"])
                 render_article_entry(
@@ -1384,6 +1433,8 @@ with tab_radar:
                     favorite_pmids=favorite_pmids,
                     local_storage=localS,
                     selection_reason=selection_reasons.get(pmid, ""),
+                    model_notice=article_model_notices.get(pmid, ""),
+                    available_models=available_models,
                 )
 
             if other_articles:
@@ -1434,8 +1485,14 @@ with tab_radar:
                                             art,
                                             api_key=effective_api_key,
                                             model_name=selected_model,
+                                            available_models=available_models,
                                         )
                                         st.session_state["analyzed_map"][pmid] = res
+                                        used_m = res.get("model_used", "")
+                                        if used_m and used_m != selected_model:
+                                            st.session_state["article_model_notices"][
+                                                pmid
+                                            ] = f"Analizado con {used_m} por saturación temporal de {selected_model}."
                                         st.rerun()
                                     except Exception as exc:
                                         st.error(format_api_error(exc))
@@ -1466,4 +1523,5 @@ with tab_favs:
                 key_prefix="favs",
                 favorite_pmids=fav_pmids_set,
                 local_storage=localS,
+                available_models=available_models,
             )
