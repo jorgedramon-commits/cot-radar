@@ -20,12 +20,12 @@ load_dotenv(BASE_DIR / ".env")
 DB_PATH = BASE_DIR / "radar.db"
 
 PREFERRED_FREE_TIER_MODELS: list[str] = [
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
     "gemini-2.5-flash",
 ]
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
@@ -56,6 +56,16 @@ Reglas estrictas:
 2. Si el diseño o el tamaño muestral no figuran en el abstract, escribe literalmente "No especificado en abstract".
 3. Mantén un tono técnico, directo y orientado a la práctica clínica en Traumatología y Cirugía Ortopédica.
 4. Responde únicamente ajustándote al esquema JSON solicitado."""
+
+BATCH_SYSTEM_INSTRUCTION = """Eres un cirujano ortopédico y traumatólogo (COT) senior y revisor científico experto en medicina basada en la evidencia.
+Recibirás varios artículos científicos de PubMed (cada uno identificado por su PMID). Debes devolver un análisis crítico conciso, riguroso y clínicamente útil en español para CADA UNO de los artículos enviados.
+
+Reglas estrictas:
+1. Devuelve exactamente un elemento en `analisis` por cada artículo recibido, conservando su `pmid` exacto sin alterarlo ni omitir ninguno.
+2. Extrae datos y cifras EXCLUSIVAMENTE del abstract de cada artículo. Nunca mezcles cifras entre artículos ni inventes porcentajes, valores p, tamaños muestrales ni resultados.
+3. Si el diseño o el tamaño muestral no figuran en el abstract de un artículo, escribe literalmente "No especificado en abstract".
+4. Mantén un tono técnico, directo y orientado a la práctica clínica en Traumatología y Cirugía Ortopédica.
+5. Responde únicamente ajustándote al esquema JSON solicitado."""
 
 TRIAGE_SYSTEM_INSTRUCTION = """Eres el editor jefe de una revista de Cirugía Ortopédica y Traumatología (COT).
 Recibirás una lista de artículos candidatos recién publicados en PubMed y debes seleccionar los artículos con mayor valor clínico para un cirujano ortopédico.
@@ -156,6 +166,17 @@ class ArticleAnalysis(BaseModel):
             "2-3 frases (objetivo/diseño + resultado principal) para el modo "
             "'Otros artículos' o 'Tráilers PAP'."
         ),
+    )
+
+
+class BatchArticleAnalysisItem(ArticleAnalysis):
+    pmid: str = Field(..., description="PMID exacto del artículo analizado.")
+
+
+class BatchArticleAnalysisResponse(BaseModel):
+    analisis: list[BatchArticleAnalysisItem] = Field(
+        ...,
+        description="Lista con el análisis crítico de cada artículo enviado.",
     )
 
 
@@ -352,6 +373,24 @@ def get_cached_analysis(pmid: str, db_path: Path = DB_PATH) -> dict[str, Any] | 
     if row is None:
         return None
     return json.loads(row[0])
+
+
+def get_cached_analyses_bulk(
+    pmids: list[str],
+    db_path: Path = DB_PATH,
+) -> dict[str, dict[str, Any]]:
+    """Devuelve en una sola consulta SQL todos los análisis ya cacheados para los PMIDs indicados."""
+    clean_pmids = [str(p).strip() for p in pmids if str(p).strip()]
+    if not clean_pmids:
+        return {}
+    init_db(db_path)
+    placeholders = ",".join("?" for _ in clean_pmids)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT pmid, analysis_json FROM analyses WHERE pmid IN ({placeholders})",
+            tuple(clean_pmids),
+        ).fetchall()
+    return {str(row[0]): json.loads(row[1]) for row in rows}
 
 
 def save_analysis(
@@ -580,13 +619,23 @@ def delete_preset(preset_id: int, db_path: Path = DB_PATH) -> None:
         conn.commit()
 
 
-def _get_genai_client(api_key: str | None = None) -> genai.Client:
+def _get_genai_client(
+    api_key: str | None = None,
+    timeout_ms: int = 25_000,
+) -> genai.Client:
     resolved_key = (api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
     if not resolved_key:
         raise RuntimeError(
             "No se encontró una API Key de Gemini. Introdúcela en «Configuración de API» o configúrala en .env."
         )
-    return genai.Client(api_key=resolved_key)
+    try:
+        http_options = types.HttpOptions(
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+    except Exception:
+        http_options = types.HttpOptions(timeout=timeout_ms)
+    return genai.Client(api_key=resolved_key, http_options=http_options)
 
 
 def _is_retryable_server_error(exc: Exception) -> bool:
@@ -601,11 +650,15 @@ def _is_retryable_server_error(exc: Exception) -> bool:
     )
 
 
-def _is_zero_quota_429(exc: Exception) -> bool:
+def _is_rate_limit_429(exc: Exception) -> bool:
     code = getattr(exc, "code", None)
     msg_lower = str(exc).lower()
-    is_429 = code == 429 or "429" in msg_lower or "resource_exhausted" in msg_lower
-    return is_429 and ("limit: 0" in msg_lower or "limit:0" in msg_lower)
+    return code == 429 or "429" in msg_lower or "resource_exhausted" in msg_lower
+
+
+def _is_zero_quota_429(exc: Exception) -> bool:
+    msg_lower = str(exc).lower()
+    return _is_rate_limit_429(exc) and ("limit: 0" in msg_lower or "limit:0" in msg_lower)
 
 
 def _build_fallback_candidates(
@@ -660,16 +713,18 @@ def _generate_structured_with_fallback(
     model_name: str | None = None,
     available_models: list[str] | None = None,
     temperature: float = 0.2,
-    retry_delays: tuple[int, ...] = (2, 4),
+    retry_delays: tuple[float, ...] = (1.5,),
     max_fallbacks: int = 2,
+    timeout_ms: int = 25_000,
 ) -> tuple[BaseModel, str]:
     """
     Llama a Gemini con salida estructurada aplicando:
-    - Hasta 2 reintentos con espera progresiva (2s, 4s) ante errores temporales 503/500/overloaded.
-    - Cambio automático a hasta 2 modelos de respaldo si persiste 503 o si hay 429 con limit: 0.
+    - Sin reintentos ocultos lentos del SDK (HttpRetryOptions(attempts=1)).
+    - Hasta 1 reintento breve (1.5s) ante errores temporales 503/500/overloaded.
+    - Cambio inmediato a hasta 2 modelos de respaldo ante cualquier 429 o 503 persistente.
     Devuelve (modelo_pydantic_validado, model_used).
     """
-    client = _get_genai_client(api_key=api_key)
+    client = _get_genai_client(api_key=api_key, timeout_ms=timeout_ms)
     resolved_model = (model_name or "").strip() or DEFAULT_MODEL
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -703,8 +758,8 @@ def _generate_structured_with_fallback(
                 return schema.model_validate_json(response.text), candidate
             except Exception as exc:
                 last_error = exc
-                if _is_zero_quota_429(exc):
-                    # Sin cuota gratuita en este modelo concreto: saltar directo al respaldo
+                if _is_rate_limit_429(exc):
+                    # Límite de cuota (RPM o limit: 0) en este modelo: saltar de inmediato al respaldo
                     if has_next_model:
                         break
                     raise
@@ -715,7 +770,7 @@ def _generate_structured_with_fallback(
                     if has_next_model:
                         break
                     raise
-                # Otros errores (ej. 401/403 o 429 por minuto general): fallar sin bucle inútil
+                # Otros errores (ej. 401/403): fallar sin bucle inútil
                 raise
 
     raise last_error or RuntimeError("No se pudo obtener respuesta de Gemini.")
@@ -1007,6 +1062,107 @@ def analyze_article(
     analysis_dict["model_used"] = model_used
     save_analysis(article_dict, analysis_dict, db_path=db_path)
     return analysis_dict
+
+
+def _build_batch_prompt(articles: list[dict[str, Any]]) -> str:
+    blocks: list[str] = [
+        f"Analiza los siguientes {len(articles)} artículos y devuelve exactamente un objeto en `analisis` por cada PMID:\n"
+    ]
+    for idx, art in enumerate(articles, start=1):
+        blocks.append(
+            f"=== ARTÍCULO {idx} ===\n"
+            f"PMID: {art.get('pmid', '')}\n"
+            f"{_build_article_prompt(art)}\n"
+        )
+    return "\n".join(blocks)
+
+
+def analyze_articles_batch(
+    articles: list[dict[str, Any]],
+    api_key: str | None = None,
+    db_path: Path = DB_PATH,
+    model_name: str | None = None,
+    available_models: list[str] | None = None,
+    chunk_size: int = 8,
+) -> dict[str, dict[str, Any]]:
+    """
+    Analiza varios artículos en 1 sola llamada batch a Gemini (por bloques de hasta chunk_size),
+    aprovechando primero la caché local en SQLite.
+    Devuelve un diccionario {pmid: analysis_dict}.
+    """
+    init_db(db_path)
+    valid_articles = [a for a in articles if str(a.get("pmid", "")).strip()]
+    if not valid_articles:
+        return {}
+
+    pmids = [str(a["pmid"]).strip() for a in valid_articles]
+    results: dict[str, dict[str, Any]] = get_cached_analyses_bulk(pmids, db_path=db_path)
+
+    # Deduplicar artículos pendientes de analizar preservando el orden
+    missing: list[dict[str, Any]] = []
+    seen_missing: set[str] = set()
+    for art in valid_articles:
+        pmid = str(art["pmid"]).strip()
+        if pmid not in results and pmid not in seen_missing:
+            seen_missing.add(pmid)
+            missing.append(art)
+
+    if not missing:
+        return results
+
+    if len(missing) == 1:
+        art = missing[0]
+        pmid = str(art["pmid"]).strip()
+        results[pmid] = analyze_article(
+            art,
+            api_key=api_key,
+            db_path=db_path,
+            model_name=model_name,
+            available_models=available_models,
+        )
+        return results
+
+    chosen_model = (model_name or "").strip() or DEFAULT_MODEL
+    step = max(1, int(chunk_size))
+
+    for start in range(0, len(missing), step):
+        chunk = missing[start : start + step]
+        chunk_by_pmid = {str(a["pmid"]).strip(): a for a in chunk}
+        prompt = _build_batch_prompt(chunk)
+
+        batch_model, model_used = _generate_structured_with_fallback(
+            prompt=prompt,
+            system_instruction=BATCH_SYSTEM_INSTRUCTION,
+            schema=BatchArticleAnalysisResponse,
+            api_key=api_key,
+            model_name=chosen_model,
+            available_models=available_models,
+            temperature=0.2,
+            timeout_ms=45_000,
+        )
+        assert isinstance(batch_model, BatchArticleAnalysisResponse)
+
+        for item in batch_model.analisis:
+            pmid = str(item.pmid).strip()
+            if pmid not in chunk_by_pmid or pmid in results:
+                continue
+            item_dict = item.model_dump(exclude={"pmid"})
+            item_dict["model_used"] = model_used
+            save_analysis(chunk_by_pmid[pmid], item_dict, db_path=db_path)
+            results[pmid] = item_dict
+
+        # Fallback puntual solo si algún PMID no vino en la respuesta batch
+        for pmid, art in chunk_by_pmid.items():
+            if pmid not in results:
+                results[pmid] = analyze_article(
+                    art,
+                    api_key=api_key,
+                    db_path=db_path,
+                    model_name=model_used,
+                    available_models=available_models,
+                )
+
+    return results
 
 
 def generate_outreach_draft(

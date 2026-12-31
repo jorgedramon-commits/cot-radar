@@ -4,7 +4,6 @@ import hashlib
 import importlib
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any
 
@@ -18,29 +17,30 @@ import pubmed_client as _pubmed_client_mod
 
 if (
     not hasattr(_analyzer_mod, "PREFERRED_FREE_TIER_MODELS")
-    or not hasattr(_analyzer_mod, "curate_top_articles")
+    or not hasattr(_analyzer_mod, "analyze_articles_batch")
+    or not hasattr(_analyzer_mod, "get_cached_analyses_bulk")
     or not hasattr(_analyzer_mod, "_generate_structured_with_fallback")
 ):
     importlib.reload(_analyzer_mod)
-if not hasattr(_pubmed_client_mod, "build_balanced_pool"):
+if not hasattr(_pubmed_client_mod, "order_for_editorial_index"):
     importlib.reload(_pubmed_client_mod)
 
 from analyzer import (
     PREFERRED_FREE_TIER_MODELS,
     analyze_article,
+    analyze_articles_batch,
     create_preset,
-    curate_top_articles,
     delete_preset,
     format_api_error,
     generate_outreach_draft,
-    get_cached_analysis,
+    get_cached_analyses_bulk,
     get_presets,
     init_db,
     list_available_models,
     select_default_model,
     update_preset,
 )
-from pubmed_client import PubMedClient, build_balanced_pool
+from pubmed_client import PubMedClient, order_for_editorial_index
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -48,7 +48,7 @@ init_db()
 
 LS_API_KEY = "cot_radar_api_key"
 LS_FAVORITES_KEY = "cot_radar_favorites"
-LS_MODEL_KEY = "cot_radar_model"
+LS_MODEL_KEY = "cot_radar_model_v2"
 
 st.set_page_config(
     page_title="Radar COT",
@@ -342,28 +342,40 @@ INK_AND_PAPER_CSS = """
         margin: 2.25rem 0 0.25rem 0;
     }
     .ink-other-row {
-        padding: 0.9rem 0 0.2rem 0;
+        padding: 0.75rem 0 0.15rem 0;
     }
-    .ink-other-title {
-        font-size: 0.97rem;
-        font-weight: 700;
-        line-height: 1.45;
-        color: #18181B;
-        margin-bottom: 0.25rem;
-    }
-    .ink-other-meta {
-        font-size: 0.78rem;
+    .ink-other-meta-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+        font-size: 0.72rem;
         color: #52525B;
         text-transform: uppercase;
-        letter-spacing: 0.04em;
+        letter-spacing: 0.05em;
+        margin-bottom: 0.4rem;
     }
-    .ink-other-meta a {
+    .ink-other-meta-row a {
         color: #8B2635 !important;
         text-decoration: none;
         font-weight: 500;
     }
-    .ink-other-meta a:hover {
+    .ink-other-meta-row a:hover {
         text-decoration: underline;
+    }
+    .ink-other-title {
+        font-size: 1rem;
+        font-weight: 700;
+        line-height: 1.45;
+        color: #18181B;
+        margin-bottom: 0.2rem;
+    }
+    .ink-abstract-text {
+        font-size: 0.9rem;
+        line-height: 1.65;
+        color: #27272A;
+        white-space: pre-wrap;
+        padding: 0.25rem 0 0.5rem 0;
     }
 
     /* Botones sobrios Tinta y Papel */
@@ -524,25 +536,106 @@ def get_available_models(api_key: str | None) -> tuple[list[str], str]:
         return list(PREFERRED_FREE_TIER_MODELS), format_api_error(exc)
 
 
-def _format_triage_summary(
-    selected_count: int,
-    pool_count: int,
-    pool_stats: dict[str, int],
-    used_fallback: bool,
-) -> str:
-    parts: list[str] = []
-    if pool_stats.get("sr_ma", 0):
-        parts.append(f"{pool_stats['sr_ma']} SR/MA")
-    if pool_stats.get("eca", 0):
-        parts.append(f"{pool_stats['eca']} ECA")
-    if pool_stats.get("cohort", 0):
-        parts.append(f"{pool_stats['cohort']} cohortes/registros")
-    if pool_stats.get("other", 0):
-        parts.append(f"{pool_stats['other']} otros")
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_pubmed_cached(
+    journals_key: tuple[str, ...] | None,
+    theme: str,
+    days: int,
+    pap_only: bool,
+    retmax: int = 120,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Consulta PubMed con caché en servidor de 1h y devuelve el índice intercalado SR/MA + ECA."""
+    client = PubMedClient()
+    journals_list = list(journals_key) if journals_key is not None else None
+    articles = client.fetch_articles(
+        journals=journals_list,
+        theme=theme,
+        days=days,
+        pap_only=pap_only,
+        retmax=retmax,
+    )
+    ordered = order_for_editorial_index(articles)
+    return ordered, client.last_esearch_count, client.last_retmax
 
-    breakdown = f" ({', '.join(parts)})" if parts else ""
-    prefix = "Selección equilibrada automática" if used_fallback else "Triaje editorial"
-    return f"{prefix}: {selected_count} elegidos entre {pool_count} candidatos{breakdown}"
+
+def _format_index_breakdown(articles: list[dict[str, Any]]) -> str:
+    counts = {"sr_ma": 0, "eca": 0, "mid": 0, "other": 0}
+    for art in articles:
+        rank = art.get("priority_rank", 3)
+        if rank == 0:
+            counts["sr_ma"] += 1
+        elif rank == 1:
+            counts["eca"] += 1
+        elif rank == 2:
+            counts["mid"] += 1
+        else:
+            counts["other"] += 1
+
+    parts: list[str] = []
+    if counts["sr_ma"]:
+        parts.append(f"{counts['sr_ma']} SR/MA")
+    if counts["eca"]:
+        parts.append(f"{counts['eca']} ECA")
+    if counts["mid"]:
+        parts.append(f"{counts['mid']} cohortes/registros")
+    if counts["other"]:
+        parts.append(f"{counts['other']} otros")
+    detail = " · ".join(parts) if parts else "sin artículos"
+    return f"Índice priorizado por evidencia y revista: {detail}"
+
+
+def run_batch_analysis(
+    target_articles: list[dict[str, Any]],
+    api_key: str | None,
+    model_name: str,
+    available_models: list[str] | None = None,
+) -> int:
+    """
+    Analiza un lote de artículos en una sola llamada Batch a Gemini (aprovechando caché SQLite).
+    Actualiza st.session_state['analyzed_map'] y notas de modelo de respaldo.
+    Devuelve el número de artículos analizados/recuperados.
+    """
+    if not target_articles:
+        return 0
+    if not api_key:
+        st.error(
+            "Introduce tu API Key de Gemini en «Configuración de API» (barra lateral) para analizar artículos."
+        )
+        return 0
+
+    with st.spinner(
+        f"Analizando {len(target_articles)} artículo(s) en un solo lote con {model_name}..."
+    ):
+        try:
+            batch_results = analyze_articles_batch(
+                target_articles,
+                api_key=api_key,
+                model_name=model_name,
+                available_models=available_models,
+                chunk_size=8,
+            )
+        except Exception as exc:
+            st.error(format_api_error(exc))
+            return 0
+
+    analyzed_map = st.session_state.setdefault("analyzed_map", {})
+    notices = st.session_state.setdefault("article_model_notices", {})
+    selected_order: list[str] = st.session_state.setdefault("selected_order", [])
+
+    for art in target_articles:
+        pmid = str(art["pmid"])
+        res = batch_results.get(pmid)
+        if not res:
+            continue
+        analyzed_map[pmid] = res
+        if pmid not in selected_order:
+            selected_order.append(pmid)
+        model_used = res.get("model_used", "")
+        if model_used and model_used != model_name:
+            notices[pmid] = (
+                f"Analizado con {model_used} por saturación temporal de {model_name}."
+            )
+    return len(batch_results)
 
 
 def execute_search(
@@ -555,40 +648,43 @@ def execute_search(
     api_key: str | None,
     model_name: str,
     available_models: list[str] | None = None,
+    auto_analyze: bool = False,
 ) -> None:
-    if not api_key:
-        st.error(
-            "Introduce tu API Key de Gemini en «Configuración de API» (barra lateral) para analizar los artículos."
-        )
-        return
-
-    client = PubMedClient()
-    with st.spinner("Consultando PubMed y clasificando candidatos..."):
+    journals_key = tuple(sorted(journals)) if journals else None
+    with st.spinner("Consultando PubMed..."):
         try:
-            articles = client.fetch_articles(
-                journals=journals,
+            articles, esearch_count, retmax = fetch_pubmed_cached(
+                journals_key=journals_key,
                 theme=theme,
                 days=days,
                 pap_only=pap_only,
+                retmax=120,
             )
         except Exception as exc:
             st.error(f"Error al consultar PubMed: {exc}")
             return
 
+    # Limpiar selección previa de checkboxes antes de renderizar la nueva búsqueda
+    for k in [key for key in list(st.session_state.keys()) if str(key).startswith("pick_")]:
+        st.session_state.pop(k, None)
+
     st.session_state["search_executed"] = True
     st.session_state["fetched_articles"] = articles
-    st.session_state["analyzed_map"] = {}
     st.session_state["selected_order"] = []
     st.session_state["selection_reasons"] = {}
-    st.session_state["triage_summary"] = ""
     st.session_state["triage_fallback_notice"] = ""
     st.session_state["triage_model_notice"] = ""
     st.session_state["article_model_notices"] = {}
 
-    if client.last_esearch_count > client.last_retmax:
+    # Precargar en 0.01s cualquier análisis ya guardado en SQLite
+    cached_map = get_cached_analyses_bulk([str(a["pmid"]) for a in articles])
+    st.session_state["analyzed_map"] = cached_map
+    st.session_state["triage_summary"] = _format_index_breakdown(articles)
+
+    if esearch_count > retmax:
         st.session_state["esearch_truncated_warning"] = (
-            f"PubMed encontró {client.last_esearch_count} artículos en este periodo; "
-            f"se han descargado los {client.last_retmax} más recientes. "
+            f"PubMed encontró {esearch_count} artículos en este periodo; "
+            f"se muestran los {retmax} más recientes. "
             "Acota el intervalo o las revistas si necesitas cobertura exhaustiva."
         )
     else:
@@ -601,86 +697,19 @@ def execute_search(
         f"{theme} · {journals_desc} · Último(s) {interval_label}{pap_desc}"
     )
 
-    if articles:
-        pool = build_balanced_pool(articles, max_analyze=max_analyze)
-        with st.spinner(
-            f"Realizando triaje editorial entre {len(pool)} candidatos con {model_name}..."
-        ):
-            triage = curate_top_articles(
-                pool,
-                max_analyze=max_analyze,
+    if auto_analyze and articles:
+        if api_key:
+            batch_limit = max(1, min(8, int(max_analyze)))
+            run_batch_analysis(
+                articles[:batch_limit],
                 api_key=api_key,
                 model_name=model_name,
                 available_models=available_models,
             )
-
-        selected_articles = triage["selected"]
-        st.session_state["selected_order"] = [
-            str(art["pmid"]) for art in selected_articles
-        ]
-        st.session_state["selection_reasons"] = {
-            str(art["pmid"]): art.get("motivo_seleccion", "")
-            for art in selected_articles
-            if art.get("motivo_seleccion")
-        }
-        st.session_state["triage_summary"] = _format_triage_summary(
-            selected_count=len(selected_articles),
-            pool_count=len(pool),
-            pool_stats=triage["pool_stats"],
-            used_fallback=triage["used_fallback"],
-        )
-        triage_model_used = triage.get("model_used", "")
-        if not triage["used_fallback"] and triage_model_used and triage_model_used != model_name:
-            st.session_state["triage_model_notice"] = (
-                f"Triaje editorial realizado con {triage_model_used} por saturación temporal de {model_name}."
+        else:
+            st.info(
+                "Resultados cargados. Introduce tu API Key de Gemini en «Configuración de API» para analizar artículos."
             )
-        if triage["used_fallback"]:
-            st.session_state["triage_fallback_notice"] = (
-                f"El triaje editorial con IA no pudo completarse ({triage['fallback_reason']}) "
-                "Se aplicó un reparto equilibrado automático intercalando SR/MA y ECA."
-            )
-
-        progress_bar = st.progress(
-            0, text=f"Analizando 0 de {len(selected_articles)} artículos..."
-        )
-        made_api_call = False
-        for i, art in enumerate(selected_articles, start=1):
-            pmid = str(art["pmid"])
-            was_cached = get_cached_analysis(pmid) is not None
-            progress_bar.progress(
-                (i - 1) / len(selected_articles),
-                text=(
-                    f"Recuperando caché {i} de {len(selected_articles)} · {art['revista']}"
-                    if was_cached
-                    else f"Analizando {i} de {len(selected_articles)} · {art['revista']}"
-                ),
-            )
-            if not was_cached and made_api_call:
-                time.sleep(1)
-            try:
-                analysis = analyze_article(
-                    art,
-                    api_key=api_key,
-                    model_name=model_name,
-                    available_models=available_models,
-                )
-                st.session_state["analyzed_map"][pmid] = analysis
-                model_used = analysis.get("model_used", "")
-                if not was_cached and model_used and model_used != model_name:
-                    st.session_state["article_model_notices"][pmid] = (
-                        f"Analizado con {model_used} por saturación temporal de {model_name}."
-                    )
-                if not was_cached:
-                    made_api_call = True
-            except Exception as exc:
-                st.error(f"PMID {pmid}: {format_api_error(exc)}")
-                if not was_cached:
-                    made_api_call = True
-            progress_bar.progress(
-                i / len(selected_articles),
-                text=f"Completados {i} de {len(selected_articles)} artículos.",
-            )
-        progress_bar.empty()
 
 
 def render_article_entry(
@@ -946,11 +975,17 @@ with st.sidebar:
     pap_only = st.checkbox("Solo Publish Ahead of Print (PAP)", value=False)
 
     max_analyze = st.slider(
-        "Artículos a analizar en detalle",
-        min_value=3,
-        max_value=15,
-        value=5,
-        help="Número de artículos priorizados que se analizan automáticamente con IA.",
+        "Tamaño del lote rápido (Top N)",
+        min_value=2,
+        max_value=8,
+        value=4,
+        help="Cuántos artículos se analizan de golpe en una sola llamada rápida (2–8).",
+    )
+
+    auto_analyze = st.checkbox(
+        "Analizar Top N automáticamente al buscar",
+        value=False,
+        help="Desmarcado (recomendado): muestra la lista al instante y tú eliges cuáles analizar. Marcado: analiza el Top N en una sola llamada al buscar.",
     )
 
     search_clicked = st.button(
@@ -1113,6 +1148,7 @@ with tab_radar:
                 api_key=effective_api_key,
                 model_name=selected_model,
                 available_models=available_models,
+                auto_analyze=auto_analyze,
             )
 
     # Barra de accesos rápidos desde SQLite
@@ -1154,6 +1190,7 @@ with tab_radar:
                             api_key=effective_api_key,
                             model_name=selected_model,
                             available_models=available_models,
+                            auto_analyze=auto_analyze,
                         )
                         st.rerun()
     else:
@@ -1232,10 +1269,10 @@ with tab_radar:
                     )
                 with c_max:
                     ed_max = st.slider(
-                        "Artículos a analizar",
-                        min_value=3,
-                        max_value=15,
-                        value=max(3, min(15, cur["max_analyze"])),
+                        "Tamaño del lote rápido",
+                        min_value=2,
+                        max_value=8,
+                        value=max(2, min(8, cur["max_analyze"])),
                         key=f"ed_max_{selected_pid}",
                     )
                 ed_pap = st.checkbox(
@@ -1320,10 +1357,10 @@ with tab_radar:
                 )
             with c_max2:
                 cr_max = st.slider(
-                    "Artículos a analizar",
-                    min_value=3,
-                    max_value=15,
-                    value=5,
+                    "Tamaño del lote rápido",
+                    min_value=2,
+                    max_value=8,
+                    value=4,
                     key="cr_preset_max",
                 )
             cr_pap = st.checkbox(
@@ -1379,7 +1416,7 @@ with tab_radar:
                 "selection_reasons", {}
             )
 
-            # Mantener el orden del triaje editorial para los elegidos y añadir al final los analizados bajo demanda
+            # Mantener orden de selección/análisis para los ya analizados
             analyzed_articles: list[dict[str, Any]] = []
             added_pmids: set[str] = set()
             for pmid in selected_order:
@@ -1392,8 +1429,13 @@ with tab_radar:
                     analyzed_articles.append(art)
                     added_pmids.add(pmid)
 
-            other_articles = [
+            unanalyzed_articles = [
                 art for art in articles if str(art["pmid"]) not in analyzed_map
+            ]
+            checked_articles = [
+                art
+                for art in unanalyzed_articles
+                if st.session_state.get(f"pick_{art['pmid']}", False)
             ]
 
             st.markdown(
@@ -1419,10 +1461,72 @@ with tab_radar:
             if st.session_state.get("triage_fallback_notice"):
                 st.info(st.session_state["triage_fallback_notice"])
 
+            # Barra de control editorial: acción en lote + filtro de vista
+            ctrl_btn_col, ctrl_filter_col = st.columns([1.45, 2.15])
+            with ctrl_btn_col:
+                if unanalyzed_articles:
+                    if checked_articles:
+                        batch_btn_label = f"Analizar seleccionados ({len(checked_articles)})"
+                    else:
+                        top_n = min(max_analyze, len(unanalyzed_articles))
+                        batch_btn_label = f"Analizar Top {top_n} recomendados"
+
+                    if st.button(
+                        batch_btn_label,
+                        key="batch_analyze_btn",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        if not effective_api_key:
+                            st.error(
+                                "Introduce tu API Key de Gemini en «Configuración de API» (barra lateral)."
+                            )
+                        else:
+                            if checked_articles:
+                                if len(checked_articles) > 8:
+                                    st.warning(
+                                        "Se analizarán los primeros 8 seleccionados en este lote para no saturar la cuota."
+                                    )
+                                targets = checked_articles[:8]
+                            else:
+                                targets = unanalyzed_articles[:max_analyze]
+
+                            run_batch_analysis(
+                                targets,
+                                api_key=effective_api_key,
+                                model_name=selected_model,
+                                available_models=available_models,
+                            )
+                            for art_t in targets:
+                                st.session_state.pop(f"pick_{art_t['pmid']}", None)
+                            st.rerun()
+            with ctrl_filter_col:
+                view_filter = st.radio(
+                    "Vista",
+                    options=["Todos", "Solo SR/MA y ECA", "Solo analizados"],
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key="radar_view_filter",
+                )
+
+            # Artículos ya analizados (arriba)
             article_model_notices: dict[str, str] = st.session_state.get(
                 "article_model_notices", {}
             )
-            for art in analyzed_articles:
+            visible_analyzed = analyzed_articles
+            if view_filter == "Solo SR/MA y ECA":
+                visible_analyzed = [
+                    art
+                    for art in analyzed_articles
+                    if art.get("priority_rank", 3) in (0, 1)
+                ]
+
+            if view_filter == "Solo analizados" and not visible_analyzed:
+                st.caption(
+                    "Aún no has analizado ningún artículo en esta búsqueda. Marca casillas abajo o pulsa «Analizar Top recomendados»."
+                )
+
+            for art in visible_analyzed:
                 pmid = str(art["pmid"])
                 render_article_entry(
                     article=art,
@@ -1437,66 +1541,128 @@ with tab_radar:
                     available_models=available_models,
                 )
 
-            if other_articles:
-                st.markdown(
-                    f'<h3 class="ink-other-section-title">Otros artículos encontrados en este periodo ({len(other_articles)})</h3>',
-                    unsafe_allow_html=True,
-                )
-                st.caption(
-                    "Solicita el análisis crítico individual de cualquiera de estos artículos."
-                )
+            # Lista del índice pendiente de analizar (escaneable para elegir)
+            if view_filter != "Solo analizados":
+                visible_pending = unanalyzed_articles
+                if view_filter == "Solo SR/MA y ECA":
+                    visible_pending = [
+                        art
+                        for art in unanalyzed_articles
+                        if art.get("priority_rank", 3) in (0, 1)
+                    ]
 
-                for art in other_articles:
-                    pmid = str(art["pmid"])
-                    doi = (art.get("doi") or "").strip()
-                    pubmed_url = (
-                        art.get("url") or f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+                if visible_pending:
+                    heading_text = (
+                        f"Índice de artículos pendientes ({len(visible_pending)})"
+                        if analyzed_articles
+                        else f"Artículos encontrados ({len(visible_pending)})"
                     )
-                    c_info, c_btn = st.columns([3.7, 1.3])
-                    with c_info:
+                    st.markdown(
+                        f'<h3 class="ink-other-section-title">{heading_text}</h3>',
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        "Marca los artículos que te interesen y pulsa «Analizar seleccionados», o despliega cualquier abstract original al instante."
+                    )
+
+                    for art in visible_pending:
+                        pmid = str(art["pmid"])
+                        doi = (art.get("doi") or "").strip()
+                        pubmed_url = (
+                            art.get("url")
+                            or f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+                        )
+                        rank = art.get("priority_rank", 3)
+                        cat_label = art.get("categoria_pubmed") or "Original"
+                        badge_cls = (
+                            "ink-badge-burgundy"
+                            if rank in (0, 1)
+                            else "ink-badge-neutral"
+                        )
+                        author = art.get("primer_autor", "")
+                        author_part = f" · {author} et al." if author else ""
                         doi_html = (
-                            f' · <a href="https://doi.org/{doi}" target="_blank">DOI: {doi} ↗</a>'
+                            f' · <a href="https://doi.org/{doi}" target="_blank">DOI ↗</a>'
                             if doi
                             else f' · <a href="{pubmed_url}" target="_blank">PubMed ↗</a>'
                         )
+
+                        c_info, c_actions = st.columns([3.55, 1.45])
+                        with c_info:
+                            st.markdown(
+                                '<div class="ink-other-row">'
+                                '<div class="ink-other-meta-row">'
+                                f'<span class="{badge_cls}">{cat_label}</span>'
+                                f'<span>{art.get("revista", "")} · {art.get("fecha", "") or "Sin fecha"}{author_part}{doi_html}</span>'
+                                "</div>"
+                                f'<div class="ink-other-title">{art.get("titulo", "")}</div>'
+                                "</div>",
+                                unsafe_allow_html=True,
+                            )
+                        with c_actions:
+                            st.markdown(
+                                "<div style='height:0.5rem;'></div>",
+                                unsafe_allow_html=True,
+                            )
+                            act_pick, act_btn = st.columns([0.95, 1.2])
+                            with act_pick:
+                                st.checkbox(
+                                    "Elegir",
+                                    key=f"pick_{pmid}",
+                                )
+                            with act_btn:
+                                if st.button(
+                                    "Analizar",
+                                    key=f"analyze_extra_{pmid}",
+                                    use_container_width=True,
+                                    type="secondary",
+                                ):
+                                    if not effective_api_key:
+                                        st.error(
+                                            "Introduce tu API Key de Gemini en «Configuración de API»."
+                                        )
+                                    else:
+                                        with st.spinner("Analizando artículo..."):
+                                            try:
+                                                res = analyze_article(
+                                                    art,
+                                                    api_key=effective_api_key,
+                                                    model_name=selected_model,
+                                                    available_models=available_models,
+                                                )
+                                                st.session_state["analyzed_map"][
+                                                    pmid
+                                                ] = res
+                                                if pmid not in selected_order:
+                                                    st.session_state[
+                                                        "selected_order"
+                                                    ].append(pmid)
+                                                used_m = res.get("model_used", "")
+                                                if used_m and used_m != selected_model:
+                                                    st.session_state[
+                                                        "article_model_notices"
+                                                    ][
+                                                        pmid
+                                                    ] = f"Analizado con {used_m} por saturación temporal de {selected_model}."
+                                                st.session_state.pop(
+                                                    f"pick_{pmid}", None
+                                                )
+                                                st.rerun()
+                                            except Exception as exc:
+                                                st.error(format_api_error(exc))
+
+                        abstract_text = (art.get("abstract") or "").strip()
+                        if abstract_text:
+                            with st.expander("Ver abstract original", expanded=False):
+                                st.markdown(
+                                    f'<div class="ink-abstract-text">{abstract_text}</div>',
+                                    unsafe_allow_html=True,
+                                )
+
                         st.markdown(
-                            '<div class="ink-other-row">'
-                            f'<div class="ink-other-title">{art.get("titulo", "")}</div>'
-                            f'<div class="ink-other-meta">{art.get("revista", "")} · {art.get("fecha", "") or "Sin fecha"}{doi_html}</div>'
-                            "</div>",
+                            '<hr class="ink-divider" style="margin-top:0.55rem;">',
                             unsafe_allow_html=True,
                         )
-                    with c_btn:
-                        st.markdown("<div style='height:0.9rem;'></div>", unsafe_allow_html=True)
-                        if st.button(
-                            "Analizar este artículo",
-                            key=f"analyze_extra_{pmid}",
-                            use_container_width=True,
-                            type="secondary",
-                        ):
-                            if not effective_api_key:
-                                st.error(
-                                    "Introduce tu API Key de Gemini en «Configuración de API»."
-                                )
-                            else:
-                                with st.spinner("Analizando artículo..."):
-                                    try:
-                                        res = analyze_article(
-                                            art,
-                                            api_key=effective_api_key,
-                                            model_name=selected_model,
-                                            available_models=available_models,
-                                        )
-                                        st.session_state["analyzed_map"][pmid] = res
-                                        used_m = res.get("model_used", "")
-                                        if used_m and used_m != selected_model:
-                                            st.session_state["article_model_notices"][
-                                                pmid
-                                            ] = f"Analizado con {used_m} por saturación temporal de {selected_model}."
-                                        st.rerun()
-                                    except Exception as exc:
-                                        st.error(format_api_error(exc))
-                    st.markdown('<hr class="ink-divider" style="margin-top:0.85rem;">', unsafe_allow_html=True)
 
 # -------------------- PESTAÑA 2: MIS FAVORITOS --------------------
 with tab_favs:

@@ -98,7 +98,7 @@ class PubMedClient:
         self.session.headers.update({"User-Agent": "COT-Journal-Review/1.0"})
 
         self.last_esearch_count: int = 0
-        self.last_retmax: int = 500
+        self.last_retmax: int = 120
 
         raw_jp: dict[str, int] = self.config.get("journal_priority", {}) or {}
         self._journal_priority_map: dict[str, int] = {
@@ -167,7 +167,7 @@ class PubMedClient:
         self,
         query: str,
         days: int = 30,
-        retmax: int = 500,
+        retmax: int = 120,
     ) -> list[str]:
         params = self._base_params()
         params.update(
@@ -411,7 +411,7 @@ class PubMedClient:
         theme: str | None = None,
         days: int = 30,
         pap_only: bool = False,
-        retmax: int = 500,
+        retmax: int = 120,
     ) -> list[dict[str, Any]]:
         query = self.build_query(journals=journals, theme=theme, pap_only=pap_only)
         pmids = self.esearch(query=query, days=days, retmax=retmax)
@@ -429,6 +429,47 @@ class PubMedClient:
             )
         )
         return articles
+
+
+def order_for_editorial_index(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Reordena el índice de artículos (ya ordenados internamente por journal_priority y -pmid)
+    intercalando rango 0 (SR/MA y guías) y rango 1 (ECA) uno a uno para que ninguno oculte
+    al otro, seguido de los rangos 2, 3 y 4.
+    """
+    buckets: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: [], 4: []}
+    for art in articles:
+        rank = art.get("priority_rank")
+        if rank not in buckets:
+            rank = PubMedClient._priority_rank(art)
+            art["priority_rank"] = rank
+        buckets[rank].append(art)
+
+    ordered: list[dict[str, Any]] = []
+    idx_0 = 0
+    idx_1 = 0
+    turn = 0
+    while idx_0 < len(buckets[0]) or idx_1 < len(buckets[1]):
+        if turn % 2 == 0:
+            if idx_0 < len(buckets[0]):
+                ordered.append(buckets[0][idx_0])
+                idx_0 += 1
+            elif idx_1 < len(buckets[1]):
+                ordered.append(buckets[1][idx_1])
+                idx_1 += 1
+        else:
+            if idx_1 < len(buckets[1]):
+                ordered.append(buckets[1][idx_1])
+                idx_1 += 1
+            elif idx_0 < len(buckets[0]):
+                ordered.append(buckets[0][idx_0])
+                idx_0 += 1
+        turn += 1
+
+    for rank in (2, 3, 4):
+        ordered.extend(buckets[rank])
+
+    return ordered
 
 
 def build_balanced_pool(
