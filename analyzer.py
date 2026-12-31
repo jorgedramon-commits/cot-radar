@@ -19,16 +19,18 @@ load_dotenv(BASE_DIR / ".env")
 
 DB_PATH = BASE_DIR / "radar.db"
 
+ANALYSIS_SCHEMA_VERSION = 2
+
 PREFERRED_FREE_TIER_MODELS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-4-hydrogen",
-    "gemini-2.5-flash",
 ]
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 _NON_TEXT_MODEL_TOKENS = (
     "embedding",
@@ -48,24 +50,26 @@ _NON_TEXT_MODEL_TOKENS = (
     "decision",
 )
 
-SYSTEM_INSTRUCTION = """Eres un cirujano ortopédico y traumatólogo (COT) senior y revisor científico experto en medicina basada en la evidencia.
-Tu tarea es realizar un análisis crítico conciso, riguroso y clínicamente útil en español de un artículo científico a partir de sus metadatos y abstract de PubMed.
+SYSTEM_INSTRUCTION = """Eres un jefe de sección y revisor metodológico senior en Cirugía Ortopédica y Traumatología (COT) preparando la sesión bibliográfica crítica de un servicio hospitalario.
+Tu tarea es redactar un análisis crítico profundo, riguroso y clínicamente útil en español de un artículo científico a partir de sus metadatos y abstract de PubMed.
 
-Reglas estrictas:
-1. Extrae datos y cifras EXCLUSIVAMENTE del abstract proporcionado. Nunca inventes porcentajes, valores p, tamaños muestrales ni resultados que no aparezcan explícitamente.
-2. Si el diseño o el tamaño muestral no figuran en el abstract, escribe literalmente "No especificado en abstract".
-3. Mantén un tono técnico, directo y orientado a la práctica clínica en Traumatología y Cirugía Ortopédica.
-4. Responde únicamente ajustándote al esquema JSON solicitado."""
-
-BATCH_SYSTEM_INSTRUCTION = """Eres un cirujano ortopédico y traumatólogo (COT) senior y revisor científico experto en medicina basada en la evidencia.
-Recibirás varios artículos científicos de PubMed (cada uno identificado por su PMID). Debes devolver un análisis crítico conciso, riguroso y clínicamente útil en español para CADA UNO de los artículos enviados.
-
-Reglas estrictas:
-1. Devuelve exactamente un elemento en `analisis` por cada artículo recibido, conservando su `pmid` exacto sin alterarlo ni omitir ninguno.
-2. Extrae datos y cifras EXCLUSIVAMENTE del abstract de cada artículo. Nunca mezcles cifras entre artículos ni inventes porcentajes, valores p, tamaños muestrales ni resultados.
-3. Si el diseño o el tamaño muestral no figuran en el abstract de un artículo, escribe literalmente "No especificado en abstract".
-4. Mantén un tono técnico, directo y orientado a la práctica clínica en Traumatología y Cirugía Ortopédica.
+Reglas obligatorias:
+1. Extrae TODAS las cifras relevantes del abstract proporcionado: tamaños muestrales por grupo, tiempo de seguimiento, escalas funcionales (ej. ASES, Constant, KOOS, IKDC, Lysholm, Harris, ODI, EVA/VAS), tasas de complicaciones/reintervención/rotura, OR/HR/RR, IC 95% y valores p. Nunca inventes cifras que no figuren explícitamente en el abstract.
+2. Si el diseño o el tamaño muestral no constan en el abstract, escribe literalmente "No especificado en abstract".
+3. Prohibido usar frases hechas vacías como «se necesitan más estudios prospectivos» o resúmenes telegráficos superficiales. Evalúa limitaciones metodológicas concretas deducibles del abstract (diseño retrospectivo, ausencia de grupo control, seguimiento insuficiente para la patología, pérdidas, heterogeneidad de estudios incluidos en SR/MA, carácter cadavérico/biomecánico no extrapolable directamente in vivo, o si una diferencia estadísticamente significativa p < 0.05 podría no alcanzar relevancia clínica / MCID).
+4. Mantén un tono técnico, directo y orientado a la toma de decisiones en consulta y quirófano.
 5. Responde únicamente ajustándote al esquema JSON solicitado."""
+
+BATCH_SYSTEM_INSTRUCTION = """Eres un jefe de sección y revisor metodológico senior en Cirugía Ortopédica y Traumatología (COT) preparando la sesión bibliográfica crítica de un servicio hospitalario.
+Recibirás varios artículos científicos de PubMed (cada uno identificado por su PMID). Debes devolver un análisis crítico profundo, riguroso y clínicamente útil en español para CADA UNO de los artículos enviados.
+
+Reglas obligatorias:
+1. Devuelve exactamente un elemento en `analisis` por cada artículo recibido, conservando su `pmid` exacto sin alterarlo ni omitir ninguno.
+2. NO recortes longitud, cifras ni profundidad crítica por analizar varios artículos juntos: cada análisis debe tener exactamente el mismo rigor y detalle que un análisis individual.
+3. Extrae TODAS las cifras relevantes del abstract de cada artículo (tamaños muestrales por grupo, seguimiento, escalas funcionales como ASES, Constant, KOOS, IKDC, Lysholm, Harris, ODI, EVA/VAS, tasas de complicaciones/reintervención/rotura, OR/HR/RR, IC 95% y valores p). Nunca mezcles cifras entre artículos ni inventes datos.
+4. Si el diseño o el tamaño muestral no figuran en el abstract de un artículo, escribe literalmente "No especificado en abstract".
+5. Prohibido usar frases hechas vacías como «se necesitan más estudios prospectivos». Evalúa sesgos metodológicos concretos, validez externa y relevancia clínica (MCID) frente a significación estadística.
+6. Responde únicamente ajustándote al esquema JSON solicitado."""
 
 TRIAGE_SYSTEM_INSTRUCTION = """Eres el editor jefe de una revista de Cirugía Ortopédica y Traumatología (COT).
 Recibirás una lista de artículos candidatos recién publicados en PubMed y debes seleccionar los artículos con mayor valor clínico para un cirujano ortopédico.
@@ -125,14 +129,14 @@ class EditorialTriageResponse(BaseModel):
 class ArticleAnalysis(BaseModel):
     titular_clinico: str = Field(
         ...,
-        description="Titular clínico directo en español (1 sola línea).",
+        description="Titular clínico directo en español con el hallazgo principal (1 línea clara, no genérica).",
     )
     diseno_y_muestra: str = Field(
         ...,
         description=(
-            "Diseño del estudio y tamaño muestral exacto (ej. 'ECA, n=120' o "
-            "'Revisión sistemática, 14 estudios'). Si no consta en el abstract, "
-            "indicar 'No especificado en abstract'."
+            "Diseño metodológico preciso y tamaño muestral desglosado si consta "
+            "(ej. 'ECA multicéntrico, n=164 (82 quirúrgico vs 82 conservador)' o "
+            "'Meta-análisis, 14 estudios (n=1.320)'). Si no consta, 'No especificado en abstract'."
         ),
     )
     tipo_estudio: Literal[
@@ -144,27 +148,34 @@ class ArticleAnalysis(BaseModel):
         "Otro",
     ] = Field(
         ...,
-        description="Categoría breve del tipo de estudio.",
+        description="Categoría del tipo de estudio.",
+    )
+    intervencion_y_seguimiento: str = Field(
+        ...,
+        description=(
+            "Patología/población estudiada, técnica quirúrgica o tratamiento evaluado "
+            "frente al comparador y tiempo de seguimiento medio/mínimo si figura en el abstract."
+        ),
     )
     resumen_detallado: str = Field(
         ...,
         description=(
-            "Objetivo y resultados estadísticos clave extraídos estrictamente "
-            "del abstract, sin inventar cifras."
+            "Síntesis completa en 4-6 frases con el objetivo y TODOS los resultados numéricos "
+            "primarios, secundarios y complicaciones reportados en el abstract (escalas, porcentajes, IC 95%, valores p)."
         ),
     )
     limitaciones_y_conclusion: str = Field(
         ...,
         description=(
-            "Análisis crítico breve con la principal limitación metodológica "
-            "y una conclusión clínica clara."
+            "Juicio crítico metodológico de traumatólogo senior (3-4 frases): sesgos concretos del diseño, "
+            "validez externa, relevancia clínica (MCID) frente a significación estadística y solidez de la conclusión."
         ),
     )
-    resumen_corto: str = Field(
+    aplicacion_practica: str = Field(
         ...,
         description=(
-            "2-3 frases (objetivo/diseño + resultado principal) para el modo "
-            "'Otros artículos' o 'Tráilers PAP'."
+            "Take-home message clínico en 1-2 frases directas: qué aporta este artículo para la toma de decisiones "
+            "en consulta o quirófano (si apoya cambiar indicación, mantener el estándar o seleccionar subgrupos)."
         ),
     )
 
@@ -363,7 +374,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
 
 
 def get_cached_analysis(pmid: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
-    """Devuelve el análisis guardado en SQLite para un PMID, o None si no existe."""
+    """Devuelve el análisis guardado en SQLite para un PMID si coincide con la versión de esquema actual."""
     init_db(db_path)
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
@@ -372,14 +383,17 @@ def get_cached_analysis(pmid: str, db_path: Path = DB_PATH) -> dict[str, Any] | 
         ).fetchone()
     if row is None:
         return None
-    return json.loads(row[0])
+    parsed = json.loads(row[0])
+    if parsed.get("schema_version") != ANALYSIS_SCHEMA_VERSION:
+        return None
+    return parsed
 
 
 def get_cached_analyses_bulk(
     pmids: list[str],
     db_path: Path = DB_PATH,
 ) -> dict[str, dict[str, Any]]:
-    """Devuelve en una sola consulta SQL todos los análisis ya cacheados para los PMIDs indicados."""
+    """Devuelve en una sola consulta SQL todos los análisis cacheados con la versión de esquema actual."""
     clean_pmids = [str(p).strip() for p in pmids if str(p).strip()]
     if not clean_pmids:
         return {}
@@ -390,7 +404,12 @@ def get_cached_analyses_bulk(
             f"SELECT pmid, analysis_json FROM analyses WHERE pmid IN ({placeholders})",
             tuple(clean_pmids),
         ).fetchall()
-    return {str(row[0]): json.loads(row[1]) for row in rows}
+    cached: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        parsed = json.loads(row[1])
+        if parsed.get("schema_version") == ANALYSIS_SCHEMA_VERSION:
+            cached[str(row[0])] = parsed
+    return cached
 
 
 def save_analysis(
@@ -398,8 +417,10 @@ def save_analysis(
     analysis_dict: dict[str, Any],
     db_path: Path = DB_PATH,
 ) -> None:
-    """Guarda o actualiza el análisis de un artículo en SQLite."""
+    """Guarda o actualiza el análisis de un artículo en SQLite marcando la versión del esquema."""
     now = datetime.now(timezone.utc).isoformat()
+    payload = dict(analysis_dict)
+    payload["schema_version"] = ANALYSIS_SCHEMA_VERSION
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -414,7 +435,7 @@ def save_analysis(
                 article_dict.get("fecha", ""),
                 article_dict.get("titulo", ""),
                 article_dict.get("primer_autor", ""),
-                json.dumps(analysis_dict, ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
                 now,
             ),
         )
@@ -715,7 +736,8 @@ def _generate_structured_with_fallback(
     temperature: float = 0.2,
     retry_delays: tuple[float, ...] = (1.5,),
     max_fallbacks: int = 2,
-    timeout_ms: int = 25_000,
+    timeout_ms: int = 35_000,
+    max_output_tokens: int | None = None,
 ) -> tuple[BaseModel, str]:
     """
     Llama a Gemini con salida estructurada aplicando:
@@ -726,12 +748,15 @@ def _generate_structured_with_fallback(
     """
     client = _get_genai_client(api_key=api_key, timeout_ms=timeout_ms)
     resolved_model = (model_name or "").strip() or DEFAULT_MODEL
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        response_mime_type="application/json",
-        response_schema=schema,
-        temperature=temperature,
-    )
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "response_mime_type": "application/json",
+        "response_schema": schema,
+        "temperature": temperature,
+    }
+    if max_output_tokens is not None:
+        config_kwargs["max_output_tokens"] = max_output_tokens
+    config = types.GenerateContentConfig(**config_kwargs)
 
     candidate_models = _build_fallback_candidates(
         primary_model=resolved_model,
@@ -1083,11 +1108,11 @@ def analyze_articles_batch(
     db_path: Path = DB_PATH,
     model_name: str | None = None,
     available_models: list[str] | None = None,
-    chunk_size: int = 8,
+    chunk_size: int = 3,
 ) -> dict[str, dict[str, Any]]:
     """
-    Analiza varios artículos en 1 sola llamada batch a Gemini (por bloques de hasta chunk_size),
-    aprovechando primero la caché local en SQLite.
+    Analiza varios artículos en lotes pequeños (chunk_size=3 por defecto para mantener
+    máxima profundidad clínica sin truncamiento), aprovechando primero la caché SQLite v2.
     Devuelve un diccionario {pmid: analysis_dict}.
     """
     init_db(db_path)
@@ -1138,7 +1163,8 @@ def analyze_articles_batch(
             model_name=chosen_model,
             available_models=available_models,
             temperature=0.2,
-            timeout_ms=45_000,
+            timeout_ms=55_000,
+            max_output_tokens=8192,
         )
         assert isinstance(batch_model, BatchArticleAnalysisResponse)
 
@@ -1177,6 +1203,16 @@ def generate_outreach_draft(
     Genera bajo demanda un borrador riguroso para LinkedIn y un guion corto de 45 segundos.
     """
     chosen_model = (model_name or model or "").strip() or DEFAULT_MODEL
+    intervencion_line = (
+        f"- Intervención y seguimiento: {analysis_dict.get('intervencion_y_seguimiento', '')}\n"
+        if analysis_dict.get("intervencion_y_seguimiento")
+        else ""
+    )
+    aplicacion_line = (
+        f"- Aplicación práctica (take-home): {analysis_dict.get('aplicacion_practica', '')}\n"
+        if analysis_dict.get("aplicacion_practica")
+        else ""
+    )
     prompt = (
         f"DATOS DEL ARTÍCULO:\n"
         f"- Revista: {article_dict.get('revista', '')}\n"
@@ -1189,8 +1225,10 @@ def generate_outreach_draft(
         f"- Titular clínico: {analysis_dict.get('titular_clinico', '')}\n"
         f"- Tipo de estudio: {analysis_dict.get('tipo_estudio', '')}\n"
         f"- Diseño y muestra: {analysis_dict.get('diseno_y_muestra', '')}\n"
+        f"{intervencion_line}"
         f"- Resumen detallado: {analysis_dict.get('resumen_detallado', '')}\n"
-        f"- Limitaciones y conclusión: {analysis_dict.get('limitaciones_y_conclusion', '')}\n\n"
+        f"- Limitaciones y conclusión: {analysis_dict.get('limitaciones_y_conclusion', '')}\n"
+        f"{aplicacion_line}\n"
         f"ABSTRACT ORIGINAL:\n{article_dict.get('abstract', 'No proporcionado (básate solo en el análisis previo).')}"
     )
 

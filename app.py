@@ -20,9 +20,12 @@ if (
     or not hasattr(_analyzer_mod, "analyze_articles_batch")
     or not hasattr(_analyzer_mod, "get_cached_analyses_bulk")
     or not hasattr(_analyzer_mod, "_generate_structured_with_fallback")
+    or not hasattr(_analyzer_mod, "ANALYSIS_SCHEMA_VERSION")
 ):
     importlib.reload(_analyzer_mod)
-if not hasattr(_pubmed_client_mod, "order_for_editorial_index"):
+if not hasattr(_pubmed_client_mod, "order_for_editorial_index") or not hasattr(
+    _pubmed_client_mod, "sort_articles_list"
+):
     importlib.reload(_pubmed_client_mod)
 
 from analyzer import (
@@ -40,7 +43,7 @@ from analyzer import (
     select_default_model,
     update_preset,
 )
-from pubmed_client import PubMedClient, order_for_editorial_index
+from pubmed_client import PubMedClient, order_for_editorial_index, sort_articles_list
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -48,7 +51,7 @@ init_db()
 
 LS_API_KEY = "cot_radar_api_key"
 LS_FAVORITES_KEY = "cot_radar_favorites"
-LS_MODEL_KEY = "cot_radar_model_v2"
+LS_MODEL_KEY = "cot_radar_model_v3"
 
 st.set_page_config(
     page_title="Radar COT",
@@ -311,6 +314,13 @@ INK_AND_PAPER_CSS = """
     .ink-critique {
         border-left: 2px solid #8B2635;
         padding: 0.15rem 0 0.15rem 1rem;
+        margin: 0.35rem 0 1rem 0;
+    }
+    .ink-takehome {
+        background-color: #F3EFE9;
+        border: 1px solid #DFC1C6;
+        border-radius: 4px;
+        padding: 0.75rem 1rem;
         margin: 0.35rem 0 1.2rem 0;
     }
     .ink-links {
@@ -480,9 +490,10 @@ def build_favorite_record(
             "diseno_y_muestra": analysis.get(
                 "diseno_y_muestra", "No especificado en abstract"
             ),
+            "intervencion_y_seguimiento": analysis.get("intervencion_y_seguimiento", ""),
             "resumen_detallado": analysis.get("resumen_detallado", ""),
             "limitaciones_y_conclusion": analysis.get("limitaciones_y_conclusion", ""),
-            "resumen_corto": analysis.get("resumen_corto", ""),
+            "aplicacion_practica": analysis.get("aplicacion_practica", ""),
         },
     }
 
@@ -604,7 +615,7 @@ def run_batch_analysis(
         return 0
 
     with st.spinner(
-        f"Analizando {len(target_articles)} artículo(s) en un solo lote con {model_name}..."
+        f"Analizando {len(target_articles)} artículo(s) en detalle con {model_name}..."
     ):
         try:
             batch_results = analyze_articles_batch(
@@ -612,7 +623,7 @@ def run_batch_analysis(
                 api_key=api_key,
                 model_name=model_name,
                 available_models=available_models,
-                chunk_size=8,
+                chunk_size=3,
             )
         except Exception as exc:
             st.error(format_api_error(exc))
@@ -746,6 +757,23 @@ def render_article_entry(
         else ""
     )
 
+    intervencion = (analysis.get("intervencion_y_seguimiento") or "").strip()
+    intervencion_html = (
+        '<div class="ink-section-head">Población, intervención y seguimiento</div>'
+        f'<div class="ink-prose">{intervencion}</div>'
+        if intervencion
+        else ""
+    )
+    aplicacion = (analysis.get("aplicacion_practica") or "").strip()
+    aplicacion_html = (
+        '<div class="ink-takehome">'
+        '<div class="ink-section-head" style="color:#8B2635;">Aplicación práctica en consulta y quirófano</div>'
+        f'<div class="ink-prose" style="margin-bottom:0;">{aplicacion}</div>'
+        "</div>"
+        if aplicacion
+        else ""
+    )
+
     # Bloque editorial limpio sin cajas ni sombras
     st.markdown(
         '<div class="ink-article-entry">'
@@ -761,12 +789,14 @@ def render_article_entry(
         f'<div class="ink-orig-citation">{article.get("titulo", "")}{author_suffix}</div>'
         f"{reason_html}"
         f"{notice_html}"
-        '<div class="ink-section-head">Resumen y resultados</div>'
+        f"{intervencion_html}"
+        '<div class="ink-section-head">Resultados clave</div>'
         f'<div class="ink-prose">{analysis.get("resumen_detallado", "")}</div>'
         '<div class="ink-critique">'
-        '<div class="ink-section-head">Limitaciones y conclusión clínica</div>'
+        '<div class="ink-section-head">Lectura crítica y limitaciones</div>'
         f'<div class="ink-prose" style="margin-bottom:0;">{analysis.get("limitaciones_y_conclusion", "")}</div>'
         "</div>"
+        f"{aplicacion_html}"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -978,8 +1008,8 @@ with st.sidebar:
         "Tamaño del lote rápido (Top N)",
         min_value=2,
         max_value=8,
-        value=4,
-        help="Cuántos artículos se analizan de golpe en una sola llamada rápida (2–8).",
+        value=3,
+        help="Cuántos artículos se analizan en profundidad por lote (bloques de 3 para mantener el máximo rigor clínico).",
     )
 
     auto_analyze = st.checkbox(
@@ -1360,7 +1390,7 @@ with tab_radar:
                     "Tamaño del lote rápido",
                     min_value=2,
                     max_value=8,
-                    value=4,
+                    value=3,
                     key="cr_preset_max",
                 )
             cr_pap = st.checkbox(
@@ -1410,7 +1440,18 @@ with tab_radar:
                 "No se han indexado artículos de investigación original verificables en el índice de este periodo"
             )
         else:
-            articles_by_pmid = {str(art["pmid"]): art for art in articles}
+            sort_label_to_mode = {
+                "Evidencia (SR/MA + ECA)": "evidencia",
+                "Más recientes": "recientes",
+                "Revista": "revista",
+            }
+            active_sort_label = st.session_state.get(
+                "radar_sort_mode", "Evidencia (SR/MA + ECA)"
+            )
+            sort_mode = sort_label_to_mode.get(active_sort_label, "evidencia")
+            sorted_articles = sort_articles_list(articles, mode=sort_mode)
+
+            articles_by_pmid = {str(art["pmid"]): art for art in sorted_articles}
             selected_order: list[str] = st.session_state.get("selected_order", [])
             selection_reasons: dict[str, str] = st.session_state.get(
                 "selection_reasons", {}
@@ -1423,14 +1464,14 @@ with tab_radar:
                 if pmid in analyzed_map and pmid in articles_by_pmid:
                     analyzed_articles.append(articles_by_pmid[pmid])
                     added_pmids.add(pmid)
-            for art in articles:
+            for art in sorted_articles:
                 pmid = str(art["pmid"])
                 if pmid in analyzed_map and pmid not in added_pmids:
                     analyzed_articles.append(art)
                     added_pmids.add(pmid)
 
             unanalyzed_articles = [
-                art for art in articles if str(art["pmid"]) not in analyzed_map
+                art for art in sorted_articles if str(art["pmid"]) not in analyzed_map
             ]
             checked_articles = [
                 art
@@ -1440,7 +1481,7 @@ with tab_radar:
 
             st.markdown(
                 f'<div class="ink-metric">'
-                f"Número de artículos originales publicados en este periodo: {len(articles)} / "
+                f"Número de artículos originales publicados en este periodo: {len(sorted_articles)} / "
                 f"Artículos analizados en detalle: {len(analyzed_articles)}"
                 f"</div>",
                 unsafe_allow_html=True,
@@ -1461,8 +1502,10 @@ with tab_radar:
             if st.session_state.get("triage_fallback_notice"):
                 st.info(st.session_state["triage_fallback_notice"])
 
-            # Barra de control editorial: acción en lote + filtro de vista
-            ctrl_btn_col, ctrl_filter_col = st.columns([1.45, 2.15])
+            # Barra de control editorial: acción en lote + ordenación + filtro de vista
+            ctrl_btn_col, ctrl_sort_col, ctrl_filter_col = st.columns(
+                [1.25, 1.35, 1.55]
+            )
             with ctrl_btn_col:
                 if unanalyzed_articles:
                     if checked_articles:
@@ -1500,6 +1543,15 @@ with tab_radar:
                             for art_t in targets:
                                 st.session_state.pop(f"pick_{art_t['pmid']}", None)
                             st.rerun()
+            with ctrl_sort_col:
+                st.selectbox(
+                    "Ordenar por",
+                    options=list(sort_label_to_mode.keys()),
+                    index=0,
+                    key="radar_sort_mode",
+                    label_visibility="collapsed",
+                    format_func=lambda s: f"Orden: {s}",
+                )
             with ctrl_filter_col:
                 view_filter = st.radio(
                     "Vista",

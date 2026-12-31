@@ -275,6 +275,7 @@ class PubMedClient:
             }
             rank = self._priority_rank(article_dict)
             article_dict["priority_rank"] = rank
+            article_dict["journal_tier"] = self._journal_priority_rank(revista)
             article_dict["categoria_pubmed"] = PRIORITY_LABELS.get(rank, "Otro")
             parsed.append(article_dict)
 
@@ -429,6 +430,58 @@ class PubMedClient:
             )
         )
         return articles
+
+
+def _date_sort_key(fecha: str) -> str:
+    m = re.search(r"(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", str(fecha or ""))
+    if not m:
+        return "0000-00-00"
+    year = m.group(1)
+    month = (m.group(2) or "00").zfill(2)
+    day = (m.group(3) or "00").zfill(2)
+    return f"{year}-{month}-{day}"
+
+
+def sort_articles_list(
+    articles: list[dict[str, Any]],
+    mode: str = "evidencia",
+) -> list[dict[str, Any]]:
+    """
+    Ordena una lista de artículos según el modo seleccionado:
+    - 'recientes': fecha ISO descendente y PMID descendente.
+    - 'revista': nivel de revista (1–3), nombre alfabético, nivel de evidencia y PMID descendente.
+    - 'evidencia' (defecto): rango de evidencia, nivel de revista, -PMID, y luego intercalado SR/MA + ECA.
+    """
+    if mode == "recientes":
+        return sorted(
+            articles,
+            key=lambda a: (
+                _date_sort_key(a.get("fecha", "")),
+                int(a["pmid"]) if str(a.get("pmid", "")).isdigit() else 0,
+            ),
+            reverse=True,
+        )
+
+    if mode == "revista":
+        return sorted(
+            articles,
+            key=lambda a: (
+                int(a.get("journal_tier", 3)),
+                (a.get("revista") or "").lower(),
+                int(a.get("priority_rank", 3)),
+                -(int(a["pmid"]) if str(a.get("pmid", "")).isdigit() else 0),
+            ),
+        )
+
+    base_sorted = sorted(
+        articles,
+        key=lambda a: (
+            int(a.get("priority_rank", PubMedClient._priority_rank(a))),
+            int(a.get("journal_tier", 3)),
+            -(int(a["pmid"]) if str(a.get("pmid", "")).isdigit() else 0),
+        ),
+    )
+    return order_for_editorial_index(base_sorted)
 
 
 def order_for_editorial_index(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
